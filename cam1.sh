@@ -36,9 +36,15 @@ cleanup() {
 	if [ -n "$CHILD_PID" ]; then
 		kill "$CHILD_PID" 2>/dev/null || true
 		wait "$CHILD_PID" 2>/dev/null || true
+		CHILD_PID=""
 	fi
 }
-trap cleanup TERM INT EXIT
+on_signal() {
+	cleanup
+	exit 0
+}
+trap on_signal TERM INT
+trap cleanup EXIT
 
 while true; do
 	RECORD_DIR=$("$SCRIPT_DIR/storage_select.sh")
