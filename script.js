@@ -25,6 +25,40 @@ const streams = [
   let nvrDetectionAutoRefreshIntervalId = null;
   let cachedUserLogs = [];
   let currentLogSort = { column: 'timestamp', order: 'desc' };
+  let activeView = null;
+  const viewIntervals = new Map();
+  let lastRecordingsCam = null;
+
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function setViewInterval(key, fn, ms) {
+    clearViewInterval(key);
+    const id = setInterval(() => {
+      if (document.hidden || !currentUserRole) return;
+      fn();
+    }, ms);
+    viewIntervals.set(key, id);
+  }
+
+  function clearViewInterval(key) {
+    const id = viewIntervals.get(key);
+    if (id) {
+      clearInterval(id);
+      viewIntervals.delete(key);
+    }
+  }
+
+  function clearAllViewIntervals() {
+    for (const id of viewIntervals.values()) clearInterval(id);
+    viewIntervals.clear();
+  }
 
   // Track real human activity to reset the idle countdown
   ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll'].forEach(evt => {
@@ -43,38 +77,50 @@ const streams = [
     }
     console.warn('[AUTH] Session expired or unauthorized access detected.');
     currentUserRole = null;
-    
+    if (typeof stopLiveStreams === 'function') stopLiveStreams();
+    if (typeof stopPlaybackForViewLeave === 'function') stopPlaybackForViewLeave();
+
     // Stop polling intervals immediately
     if (storageStatsIntervalId) { clearInterval(storageStatsIntervalId); storageStatsIntervalId = null; }
     if (superadminLogsIntervalId) { clearInterval(superadminLogsIntervalId); superadminLogsIntervalId = null; }
     if (nvrDetectionAutoRefreshIntervalId) { clearInterval(nvrDetectionAutoRefreshIntervalId); nvrDetectionAutoRefreshIntervalId = null; }
     if (typeof logsIntervalId !== 'undefined' && logsIntervalId) { clearInterval(logsIntervalId); logsIntervalId = null; }
+    clearAllViewIntervals();
+    activeView = null;
 
     // Pause active video playback and live streams
     if (typeof historyPlayer !== 'undefined' && historyPlayer) {
       try { historyPlayer.pause(); } catch (e) {}
     }
-    if (typeof pauseLiveStreamsForPlayback === 'function') {
-      pauseLiveStreamsForPlayback();
+    if (typeof preloadNextPlayer !== 'undefined' && preloadNextPlayer) {
+      try { preloadNextPlayer.removeAttribute('src'); preloadNextPlayer.load(); } catch (e) {}
     }
+    const jumpModal = document.getElementById('jump-modal');
+    if (jumpModal) jumpModal.style.display = 'none';
 
     // Show login overlay
     const mainContent = document.getElementById('main-content');
     if (overlay) overlay.style.display = 'flex';
-    if (mainContent) mainContent.style.display = 'none';
+    if (mainContent) mainContent.hidden = true;
 
     // Show clean user notice
     const errorEl = document.getElementById('login-error') || document.getElementById('error-message');
     if (errorEl) {
-      errorEl.innerText = customMessage || '⚠️ Sesi Anda telah berakhir karena tidak ada aktivitas. Silakan login kembali.';
+      errorEl.innerText = customMessage || 'Sesi Anda telah berakhir. Silakan login kembali.';
       errorEl.style.display = 'block';
     }
+    const usernameInput = document.getElementById('username');
+    if (usernameInput) { try { usernameInput.focus(); } catch (e) {} }
   }
   window.triggerSessionExpired = triggerSessionExpired;
 
   function checkAuthStatus(response, customMessage) {
-    if (response && (response.status === 401 || response.status === 403)) {
-      triggerSessionExpired(customMessage || '⚠️ Sesi Anda telah berakhir. Silakan login kembali.');
+    if (response && response.status === 401) {
+      triggerSessionExpired(customMessage || 'Sesi Anda telah berakhir. Silakan login kembali.');
+      return false;
+    }
+    if (response && response.status === 403) {
+      console.warn('[AUTH] Akses ditolak untuk peran saat ini.');
       return false;
     }
     return true;
@@ -233,61 +279,129 @@ const streams = [
 
   const grid = document.getElementById('video-grid');
   streams.forEach(stream => {
-    grid.innerHTML += `
-      <div class="cam-cell">
-        <video id="video-${stream.id}" muted playsinline></video>
-      </div>
-    `;
+    const cell = document.createElement('div');
+    cell.className = 'cam-cell';
+    cell.id = `cam-cell-${stream.id}`;
+
+    const video = document.createElement('video');
+    video.id = `video-${stream.id}`;
+    video.muted = true;
+    video.playsInline = true;
+    video.autoplay = true;
+    video.setAttribute('aria-label', `Live ${stream.name}`);
+
+    const status = document.createElement('span');
+    status.className = 'cam-status-tag';
+    status.id = `cam-status-${stream.id}`;
+    status.textContent = 'Connecting';
+
+    const name = document.createElement('span');
+    name.className = 'cam-name-tag';
+    name.textContent = `CAM 0${stream.id} - ${stream.name}`;
+
+    cell.appendChild(video);
+    cell.appendChild(status);
+    cell.appendChild(name);
+    grid.appendChild(cell);
   });
 
   let streamsInitialized = false;
   const hlsInstances = [];
+  const hlsRetryTimers = [];
 
-  function initializeStreams() {
-      if (streamsInitialized) return;
-      streamsInitialized = true;
-
-      streams.forEach((stream, idx) => {
-        setTimeout(() => {
-          const video = document.getElementById(`video-${stream.id}`);
-          if (!video) return;
-          const url = `./Streams/cam${stream.id}/index.m3u8`;
-          if (Hls.isSupported()) {
-            const hls = new Hls({
-              lowLatencyMode: true,
-              liveSyncDuration: LIVE_DELAY_SEC,
-              liveMaxLatencyDuration: LIVE_DELAY_SEC + 3,
-              backBufferLength: 0,
-              maxLiveSyncPlaybackRate: 1.5,
-              manifestLoadingMaxRetry: 4,
-              manifestLoadingRetryDelay: 1000
-            });
-            hls.loadSource(url);
-            hls.attachMedia(video);
-            hlsInstances.push(hls);
-            hls.on(Hls.Events.MANIFEST_PARSED, () => {
-              video.play().catch(() => null);
-              applyLiveDelay(video);
-            });
-            hls.on(Hls.Events.ERROR, (event, data) => {
-              if (data.fatal) {
-                switch (data.type) {
-                  case Hls.ErrorTypes.NETWORK_ERROR:
-                    setTimeout(() => { try { hls.startLoad(); } catch (e) {} }, 3000);
-                    break;
-                  case Hls.ErrorTypes.MEDIA_ERROR:
-                    setTimeout(() => { try { hls.recoverMediaError(); } catch (e) {} }, 2000);
-                    break;
-                  default:
-                    try { hls.destroy(); } catch (e) {}
-                    break;
-                }
-              }
-            });
-          }
-        }, idx * 80);
-      });
+  function setCamStatus(id, state, text) {
+    const el = document.getElementById(`cam-status-${id}`);
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('is-online', state === 'online');
+    el.classList.toggle('is-offline', state === 'offline');
   }
+
+  function clearHlsRetryTimers() {
+    while (hlsRetryTimers.length) clearTimeout(hlsRetryTimers.pop());
+  }
+
+  function stopLiveStreams() {
+    clearHlsRetryTimers();
+    streamsInitialized = false;
+    hlsInstances.forEach(h => {
+      try { h.destroy(); } catch (e) {}
+    });
+    hlsInstances.length = 0;
+    streams.forEach(stream => {
+      const v = document.getElementById(`video-${stream.id}`);
+      if (v) {
+        try { v.pause(); } catch (e) {}
+        try { v.removeAttribute('src'); v.load(); } catch (e) {}
+      }
+      setCamStatus(stream.id, 'offline', 'Stopped');
+    });
+  }
+  window.stopLiveStreams = stopLiveStreams;
+
+  function startLiveStreams() {
+    if (streamsInitialized) {
+      resumeLiveStreamsAfterPlayback();
+      return;
+    }
+    streamsInitialized = true;
+
+    streams.forEach((stream, idx) => {
+      setTimeout(() => {
+        if (!streamsInitialized) return;
+        const video = document.getElementById(`video-${stream.id}`);
+        if (!video) return;
+        const url = `./Streams/cam${stream.id}/index.m3u8`;
+        setCamStatus(stream.id, 'connecting', 'Connecting');
+
+        if (window.Hls && Hls.isSupported()) {
+          const hls = new Hls({
+            lowLatencyMode: true,
+            liveSyncDuration: LIVE_DELAY_SEC,
+            liveMaxLatencyDuration: LIVE_DELAY_SEC + 3,
+            backBufferLength: 0,
+            maxLiveSyncPlaybackRate: 1.5,
+            manifestLoadingMaxRetry: 1,
+            manifestLoadingRetryDelay: 1000,
+            levelLoadingMaxRetry: 2,
+            fragLoadingMaxRetry: 2
+          });
+          hlsInstances.push(hls);
+          hls.loadSource(url);
+          hls.attachMedia(video);
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            setCamStatus(stream.id, 'online', 'Live');
+            video.play().catch(() => null);
+            applyLiveDelay(video);
+          });
+          hls.on(Hls.Events.ERROR, (event, data) => {
+            if (!data.fatal) return;
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              try { hls.recoverMediaError(); } catch (e) {}
+              return;
+            }
+            setCamStatus(stream.id, 'offline', 'Offline');
+            // Slow retry avoids request storms for offline cameras.
+            const timer = setTimeout(() => {
+              if (!streamsInitialized) return;
+              try { hls.loadSource(url); } catch (e) {}
+            }, 15000);
+            hlsRetryTimers.push(timer);
+          });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          video.src = url;
+          video.addEventListener('playing', () => setCamStatus(stream.id, 'online', 'Live'), { once: true });
+          video.addEventListener('error', () => setCamStatus(stream.id, 'offline', 'Offline'), { once: true });
+          video.play().catch(() => {
+            setCamStatus(stream.id, 'offline', 'Offline');
+          });
+        } else {
+          setCamStatus(stream.id, 'offline', 'Unsupported');
+        }
+      }, idx * 80);
+    });
+  }
+  window.startLiveStreams = startLiveStreams;
 
   function pauseLiveStreamsForPlayback() {
     hlsInstances.forEach(h => {
@@ -378,34 +492,27 @@ const streams = [
   // Fungsi Baru untuk Auto-Login sebagai Guest
   // Fungsi Auto-Login sebagai Guest yang Sudah Diperbaiki
 async function loginAsGuest() {
-    // Menyesuaikan dengan ID element pesan login bawaan di index.html Anda (error-message)
-    const msgEl = document.getElementById('error-message') || document.getElementById('login-msg');
-    
+    const msgEl = document.getElementById('login-error');
     if (msgEl) {
         msgEl.style.color = 'var(--accent-2)';
         msgEl.textContent = 'Menghubungkan sebagai Guest...';
     }
-
     try {
-        // Menggunakan akun guest default (username: warga, password: sehatselalu)
-        const res = await fetch('/api/login', {
+        const res = await fetch('/api/guest-login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username: 'warga', password: 'sehatselalu' })
+            body: '{}'
         });
-        const data = await res.json();
-
-        if (data.success) {
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
             if (msgEl) {
                 msgEl.style.color = 'var(--accent-1)';
                 msgEl.textContent = 'Login Guest Berhasil! Memuat halaman...';
             }
             window.location.reload();
-        } else {
-            if (msgEl) {
-                msgEl.style.color = 'var(--accent-3)';
-                msgEl.textContent = data.error || 'Gagal login sebagai Guest.';
-            }
+        } else if (msgEl) {
+            msgEl.style.color = 'var(--accent-3)';
+            msgEl.textContent = data.message || data.error || 'Gagal login sebagai Guest.';
         }
     } catch (e) {
         if (msgEl) {
@@ -445,14 +552,19 @@ async function loginAsGuest() {
     const cam = document.getElementById('camSelect').value;
     fileListDiv.innerHTML = '<div style="padding:10px;">Searching...</div>';
 
-    if (selectedRecording && selectedRecording.cam !== cam) {
+    if (lastRecordingsCam !== cam) {
+      selectedNVRDate = '';
+      nvrDetectionEvents = [];
+      nvrFileSummaries = {};
       selectedRecording = null;
       playbackIndex = -1;
-      nvrFileSummaries = {};
+      playbackQueue = [];
     }
+    lastRecordingsCam = cam;
 
     try {
-      const response = await fetch(`/api/recordings/${cam}`);
+      const freshQuery = forceFresh ? '?fresh=1' : '';
+      const response = await fetch(`/api/recordings/${cam}${freshQuery}`);
       if (!checkAuthStatus(response)) return;
       if (!response.ok) {
         fileListDiv.innerHTML = '<div style="padding:10px; color:orange;">Gagal memuat rekaman.</div>';
@@ -723,6 +835,7 @@ async function loginAsGuest() {
     if (!track || !timelineWrapper) return;
 
     const viewportWidth = timelineWrapper.clientWidth;
+    if (!viewportWidth) return; // Hidden view; redraw when the view becomes visible.
     const trackWidth = getTrackWidth(viewportWidth);
     _cachedViewportW = viewportWidth;
     _cachedTrackW = trackWidth;
@@ -1360,7 +1473,7 @@ async function loginAsGuest() {
   let currentSelectedFileEl = null;
 
   function updateSelectedUI(filename, smoothScroll = false) {
-    const target = fileListDiv.querySelector(`[data-filename="${filename}"]`);
+    const target = Array.from(fileListDiv.querySelectorAll('.file-item')).find(el => el.dataset.filename === filename) || null;
     if (currentSelectedFileEl && currentSelectedFileEl !== target) {
       currentSelectedFileEl.classList.remove('selected');
     }
@@ -1399,7 +1512,8 @@ async function loginAsGuest() {
     if (jumpState.meridiem === 'PM') hour += 12;
 
     const targetMs = new Date(year, month - 1, day, hour, jumpState.minute, jumpState.second || 0).getTime();
-    const closest = findClosestRecording(targetMs);
+    const allClosest = findClosestRecording(targetMs);
+    const closest = allClosest && allClosest.name.startsWith(jumpState.selectedDate) ? allClosest : null;
     if (closest) {
       const prevDate = selectedNVRDate;
       selectedNVRDate = jumpState.selectedDate;
@@ -1441,43 +1555,43 @@ async function loginAsGuest() {
     playFileAtOffset(next.name, 0);
   }
 
-  function toggleAlarm() {
-  fetch('/api/trigger-alarm')
-    .then(r => r.json())
-    .then(data => {
-      const btn = document.getElementById('alarmToggle');
-      if (data.error) {
-         alert(data.error);
-         return;
+  async function triggerAlarmRequest(endpoint, buttonId, activeLabel, idleLabel, statusLabel) {
+    const btn = document.getElementById(buttonId);
+    const msg = document.getElementById('alarm-status-msg');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const res = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const data = await res.json().catch(() => ({}));
+      if (!checkAuthStatus(res)) return;
+      if (!res.ok || data.error) {
+        if (msg) { msg.style.color = 'var(--accent-3)'; msg.textContent = data.error || 'Gagal memicu alarm.'; }
+        return;
       }
       btn.classList.add('active');
-      btn.innerText = "ALARM AKTIF!";
-      setTimeout(() => { 
-        btn.classList.remove('active'); 
-        btn.innerText = "BUNYIKAN ALARM (CH 1)"; 
-      }, 5000);
-    });
-    setTimeout(() => { if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs(); }, 300);
-}
-
-function toggleSirine() {
-  fetch('/api/trigger-sirine')
-    .then(r => r.json())
-    .then(data => {
-      const btn = document.getElementById('sirineToggle');
-      if (data.error) {
-         alert(data.error);
-         return;
-      }
-      btn.classList.add('active');
-      btn.innerText = "SIRINE AKTIF!";
+      btn.innerText = activeLabel;
+      if (msg) { msg.style.color = 'var(--accent-1-dark)'; msg.textContent = statusLabel; }
       setTimeout(() => {
         btn.classList.remove('active');
-        btn.innerText = "BUNYIKAN SIRINE (CH 2)";
+        btn.innerText = idleLabel;
       }, 5000);
-      setTimeout(() => { if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs(); }, 300);
-    });
-}
+      if (currentUserRole === 'superadmin' && typeof fetchSuperadminLogs === 'function') {
+        setTimeout(() => fetchSuperadminLogs(), 300);
+      }
+    } catch (e) {
+      if (msg) { msg.style.color = 'var(--accent-3)'; msg.textContent = 'Gagal terhubung ke server.'; }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function toggleAlarm() {
+    triggerAlarmRequest('/api/trigger-alarm', 'alarmToggle', 'ALARM AKTIF!', 'BUNYIKAN ALARM (CH 1)', 'Alarm Channel 1 sedang dibunyikan.');
+  }
+
+  function toggleSirine() {
+    triggerAlarmRequest('/api/trigger-sirine', 'sirineToggle', 'SIRINE AKTIF!', 'BUNYIKAN SIRINE (CH 2)', 'Sirine Channel 2 sedang dibunyikan.');
+  }
 
   function playVideo(id) { document.getElementById(`video-${id}`).play(); }
   function pauseVideo(id) { document.getElementById(`video-${id}`).pause(); }
@@ -1580,27 +1694,48 @@ async function updateUsernameSuggestions() {
 
     try {
         const res = await fetch('/api/users-list');
+        if (!checkAuthStatus(res)) return;
         const data = await res.json();
-        
-        if (data.success && data.users) {
-            tbody.innerHTML = ''; // Reset baris lama
+        if (!data.success || !Array.isArray(data.users)) return;
 
-            data.users.forEach(user => {
-                const tr = document.createElement('tr');
-                tr.style.borderBottom = '1px solid var(--stroke-1)';
+        tbody.innerHTML = '';
+        data.users.forEach(user => {
+            const tr = document.createElement('tr');
+            tr.style.borderBottom = '1px solid var(--stroke-1)';
 
-                tr.innerHTML = `
-                    <td style="padding: 6px 8px; font-weight: bold;">${user.username}</td>
-                    <td style="padding: 6px 8px;"><span style="padding: 2px 5px; background: var(--stroke-2); border-radius: 4px; font-size: 10px;">${user.role}</span></td>
-                    <td style="padding: 6px 8px; font-family: monospace; color: var(--ink-2);">${user.password}</td>
-                    <td style="padding: 6px 8px; text-align: center; display: flex; gap: 4px; justify-content: center;">
-                        <button onclick="actionChangePassword('${user.username}')" style="padding: 3px 6px; background: var(--accent-2); color: #000; border: none; border-radius: 4px; font-size: 11px; cursor: pointer; font-weight: bold;">Edit Pwd</button>
-                        <button onclick="actionDeleteAccount('${user.username}')" style="padding: 3px 6px; background: var(--accent-3); color: #fff; border: none; border-radius: 4px; font-size: 11px; cursor: pointer; font-weight: bold;">Delete</button>
-                    </td>
-                `;
-                tbody.appendChild(tr);
-            });
-        }
+            const tdName = document.createElement('td');
+            tdName.style.cssText = 'padding: 6px 8px; font-weight: bold;';
+            tdName.textContent = user.username;
+
+            const tdRole = document.createElement('td');
+            tdRole.style.cssText = 'padding: 6px 8px;';
+            const roleSpan = document.createElement('span');
+            roleSpan.style.cssText = 'padding: 2px 5px; background: var(--stroke-2); border-radius: 4px; font-size: 10px;';
+            roleSpan.textContent = user.role;
+            tdRole.appendChild(roleSpan);
+
+            const tdActions = document.createElement('td');
+            tdActions.style.cssText = 'padding: 6px 8px; text-align: center; display: flex; gap: 4px; justify-content: center;';
+
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.textContent = 'Edit Pwd';
+            editBtn.style.cssText = 'padding: 3px 6px; background: var(--accent-2); color: #000; border: none; border-radius: 4px; font-size: 11px; cursor: pointer; font-weight: bold;';
+            editBtn.addEventListener('click', () => actionChangePassword(user.username));
+
+            const deleteBtn = document.createElement('button');
+            deleteBtn.type = 'button';
+            deleteBtn.textContent = 'Delete';
+            deleteBtn.style.cssText = 'padding: 3px 6px; background: var(--accent-3); color: #fff; border: none; border-radius: 4px; font-size: 11px; cursor: pointer; font-weight: bold;';
+            deleteBtn.addEventListener('click', () => actionDeleteAccount(user.username));
+
+            tdActions.appendChild(editBtn);
+            tdActions.appendChild(deleteBtn);
+            tr.appendChild(tdName);
+            tr.appendChild(tdRole);
+            tr.appendChild(tdActions);
+            tbody.appendChild(tr);
+        });
     } catch (e) {
         console.error("Gagal memperbarui tabel user:", e);
     }
@@ -1626,7 +1761,7 @@ async function actionChangePassword(username) {
             alert(`Password untuk "${username}" berhasil diubah!`);
             updateUsernameSuggestions();
         } else {
-            alert(data.error || "Gagal mengubah password.");
+            alert(data.message || data.error || "Gagal mengubah password.");
         }
     } catch (e) {
         alert("Terjadi kesalahan sistem.");
@@ -1689,16 +1824,17 @@ async function actionDeleteAccount(username) {
           const recInfo = (disk.isDedicated === false)
             ? `${formatBytes(disk.recordingsBytes)} (Shared with OS)`
             : formatBytes(disk.recordingsBytes);
+          const pct = Math.max(0, Math.min(100, Number(disk.percentUsed) || 0));
           diskEl.innerHTML = `
-            <div class="storage-disk-title">${title}</div>
+            <div class="storage-disk-title">${escapeHtml(title)}</div>
             <div class="storage-bar" style="height: 6px; margin: 4px 0 8px; background: #0b111b; border: 1px solid var(--stroke-2); border-radius: 999px; overflow: hidden; width: 100%;">
-              <div class="storage-bar-fill" style="height: 100%; width: ${disk.percentUsed || 0}%; background: linear-gradient(90deg, #2ecc71, #f1c40f, #e74c3c); transition: width 0.6s ease;"></div>
+              <div class="storage-bar-fill" style="height: 100%; width: ${pct}%; background: linear-gradient(90deg, #2ecc71, #f1c40f, #e74c3c); transition: width 0.6s ease;"></div>
             </div>
             <div class="storage-disk-row">Status: <span>${status}</span></div>
-            <div class="storage-disk-row">Source: <span>${disk.source || '-'}</span></div>
-            <div class="storage-disk-row">FS: <span>${disk.fsType || '-'}</span></div>
+            <div class="storage-disk-row">Source: <span>${escapeHtml(disk.source || '-')}</span></div>
+            <div class="storage-disk-row">FS: <span>${escapeHtml(disk.fsType || '-')}</span></div>
             <div class="storage-disk-row">Size: <span>${formatBytes(disk.sizeBytes)}</span></div>
-            <div class="storage-disk-row">Used: <span>${formatBytes(disk.usedBytes)} (${disk.percentUsed || 0}%)</span></div>
+            <div class="storage-disk-row">Used: <span>${formatBytes(disk.usedBytes)} (${pct}%)</span></div>
             <div class="storage-disk-row">Free: <span>${formatBytes(disk.availBytes)}</span></div>
             <div class="storage-disk-row">Recordings: <span>${recInfo}</span></div>
           `;
@@ -1717,6 +1853,7 @@ async function actionDeleteAccount(username) {
 
     try {
       const res = await fetch('/api/audio/list');
+      if (!checkAuthStatus(res)) return;
       const data = await res.json();
       
       if (data.success && Array.isArray(data.files)) {
@@ -1736,7 +1873,6 @@ async function actionDeleteAccount(username) {
         }
 
         data.files.forEach((file, index) => {
-          // Populate selectors
           if (selectAlarm) {
             const opt = document.createElement('option');
             opt.value = file.filename;
@@ -1750,36 +1886,72 @@ async function actionDeleteAccount(username) {
             selectSirine.appendChild(opt);
           }
 
-          // Populate table row
           const tr = document.createElement('tr');
           tr.style.borderBottom = '1px solid var(--stroke-1)';
-          tr.innerHTML = `
-            <td style="padding: 8px 6px; font-weight: bold; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-              ${file.filename} ${file.isDefault ? '<span style="color:var(--accent-1); font-size:10px; margin-left: 5px;">(Default)</span>' : ''}
-            </td>
-            <td style="padding: 8px 6px; color: var(--ink-2);">${formatBytes(file.size)}</td>
-            <td style="padding: 8px 6px;">
-              <select id="channel-${index}" onchange="changeDefaultChannel('${file.filename}', this.value)" style="padding: 2px 4px; font-size: 11px; margin-bottom: 0; width: 100%;">
-                <option value="stereo" ${file.defaultChannel === 'stereo' ? 'selected' : ''}>Stereo (CH 1 + CH 2)</option>
-                <option value="left" ${file.defaultChannel === 'left' ? 'selected' : ''}>Left Only (CH 1)</option>
-                <option value="right" ${file.defaultChannel === 'right' ? 'selected' : ''}>Right Only (CH 2)</option>
-              </select>
-            </td>
-            <td style="padding: 8px 6px; text-align: center; display: flex; gap: 4px; justify-content: center;">
-              <button onclick="downloadAudioFile('${file.filename}')" style="padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;">Download ⬇️</button>
-              <button onclick="playAudioOnSpeakers('${file.filename}', 'channel-${index}')" style="padding: 3px 6px; background: var(--accent-1); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;">Play 🔊</button>
-              <button onclick="pauseAudioOnSpeakers()" style="padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;">Pause ⏸️</button>
-              <button onclick="resumeAudioOnSpeakers()" style="padding: 3px 6px; background: #9bc1ff; color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;">Resume ▶️</button>
-              <button onclick="stopAudioOnSpeakers()" style="padding: 3px 6px; background: var(--accent-3); color: #fff; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;">Stop ⏹️</button>
-            </td>
-            <td style="padding: 8px 6px; text-align: center;">
-              <button onclick="deleteAudioFile('${file.filename}')" ${file.isDefault ? 'disabled style="opacity:0.3; cursor:not-allowed;"' : ''} style="padding: 3px 6px; background: transparent; border: 1px solid var(--accent-3); color: var(--accent-3); border-radius: 4px; font-size: 11px; cursor: pointer;">Delete 🗑️</button>
-            </td>
-          `;
+
+          const tdName = document.createElement('td');
+          tdName.style.cssText = 'padding: 8px 6px; font-weight: bold; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+          tdName.textContent = file.filename;
+          if (file.isDefault) {
+            const badge = document.createElement('span');
+            badge.style.cssText = 'color:var(--accent-1); font-size:10px; margin-left: 5px;';
+            badge.textContent = '(Default)';
+            tdName.appendChild(badge);
+          }
+
+          const tdSize = document.createElement('td');
+          tdSize.style.cssText = 'padding: 8px 6px; color: var(--ink-2);';
+          tdSize.textContent = formatBytes(file.size);
+
+          const tdChannel = document.createElement('td');
+          tdChannel.style.cssText = 'padding: 8px 6px;';
+          const selectChannel = document.createElement('select');
+          selectChannel.id = `channel-${index}`;
+          selectChannel.style.cssText = 'padding: 2px 4px; font-size: 11px; margin-bottom: 0; width: 100%;';
+          [['stereo', 'Stereo (CH 1 + CH 2)'], ['left', 'Left Only (CH 1)'], ['right', 'Right Only (CH 2)']].forEach(([value, label]) => {
+            const opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = label;
+            if (file.defaultChannel === value) opt.selected = true;
+            selectChannel.appendChild(opt);
+          });
+          selectChannel.addEventListener('change', () => changeDefaultChannel(file.filename, selectChannel.value));
+          tdChannel.appendChild(selectChannel);
+
+          const tdActions = document.createElement('td');
+          tdActions.style.cssText = 'padding: 8px 6px; text-align: center; display: flex; gap: 4px; justify-content: center;';
+          const addAction = (label, style, handler) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = label;
+            btn.style.cssText = style;
+            btn.addEventListener('click', handler);
+            tdActions.appendChild(btn);
+          };
+          addAction('Download', 'padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => downloadAudioFile(file.filename));
+          addAction('Play', 'padding: 3px 6px; background: var(--accent-1); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => playAudioOnSpeakers(file.filename, `channel-${index}`));
+          addAction('Pause', 'padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => pauseAudioOnSpeakers());
+          addAction('Resume', 'padding: 3px 6px; background: #9bc1ff; color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => resumeAudioOnSpeakers());
+          addAction('Stop', 'padding: 3px 6px; background: var(--accent-3); color: #fff; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => stopAudioOnSpeakers());
+
+          const tdDelete = document.createElement('td');
+          tdDelete.style.cssText = 'padding: 8px 6px; text-align: center;';
+          const deleteBtn = document.createElement('button');
+          deleteBtn.type = 'button';
+          deleteBtn.textContent = 'Delete';
+          deleteBtn.disabled = Boolean(file.isDefault);
+          deleteBtn.style.cssText = 'padding: 3px 6px; background: transparent; border: 1px solid var(--accent-3); color: var(--accent-3); border-radius: 4px; font-size: 11px; cursor: pointer;' + (file.isDefault ? ' opacity:0.3; cursor:not-allowed;' : '');
+          deleteBtn.addEventListener('click', () => deleteAudioFile(file.filename));
+          tdDelete.appendChild(deleteBtn);
+
+          tr.appendChild(tdName);
+          tr.appendChild(tdSize);
+          tr.appendChild(tdChannel);
+          tr.appendChild(tdActions);
+          tr.appendChild(tdDelete);
           tbody.appendChild(tr);
         });
 
-        // Restore selections if still available in list
         if (selectAlarm) {
           const hasPrev = Array.from(selectAlarm.options).some(opt => opt.value === prevAlarm);
           selectAlarm.value = hasPrev ? prevAlarm : 'Alarm.mpeg';
@@ -1997,7 +2169,7 @@ async function actionDeleteAccount(username) {
     }
     const msgEl = document.getElementById('audio-console-msg');
     try {
-      const res = await fetch(`/api/audio/${filename}`, { method: 'DELETE' });
+      const res = await fetch(`/api/audio/${encodeURIComponent(filename)}`, { method: 'DELETE' });
       const data = await res.json();
       if (data.success) {
         if (msgEl) {
@@ -2042,97 +2214,181 @@ async function actionDeleteAccount(username) {
     }
   }
 
-  function applyPermissions(role) {
-      currentUserRole = role;
-      document.getElementById('login-overlay').style.display = 'none';
-      document.getElementById('main-content').style.display = 'block';
-      
-      // Initialize video streams only after logging in
-      initializeStreams();
+  const VIEW_ROLES = {
+    live: ['guest', 'admin', 'superadmin'],
+    playback: ['admin', 'superadmin'],
+    storage: ['admin', 'superadmin'],
+    'system-logs': ['superadmin'],
+    users: ['superadmin'],
+    'activity-logs': ['superadmin'],
+    audio: ['superadmin'],
+    about: ['guest', 'admin', 'superadmin']
+  };
 
-      const cleanupBlock = document.getElementById('auto-cleanup-block');
-      const superadminPanel = document.getElementById('superadmin-panel');
-      const systemLogsPanel = document.getElementById('system-logs-panel');
-      
-      const alarmContainer = document.getElementById('alarm-container');
-      const playbackPanel = document.getElementById('playback-panel');
-      const storagePanel = document.getElementById('storage-panel');
+  function userCanView(view, role) {
+    return Boolean(role && VIEW_ROLES[view] && VIEW_ROLES[view].includes(role));
+  }
 
-      // Reset idle activity timer & clear any lingering intervals
-      lastUserActivity = Date.now();
-      if (storageStatsIntervalId) { clearInterval(storageStatsIntervalId); storageStatsIntervalId = null; }
-      if (superadminLogsIntervalId) { clearInterval(superadminLogsIntervalId); superadminLogsIntervalId = null; }
-      if (nvrDetectionAutoRefreshIntervalId) { clearInterval(nvrDetectionAutoRefreshIntervalId); nvrDetectionAutoRefreshIntervalId = null; }
+  function defaultViewForRole(role) {
+    return 'live';
+  }
 
-      if (role === 'guest') {
-          if (alarmContainer) alarmContainer.style.display = 'none';
-          if (playbackPanel) playbackPanel.style.display = 'none';
-          if (storagePanel) storagePanel.style.display = 'none';
-          if (superadminPanel) superadminPanel.style.display = 'none';
-          if (systemLogsPanel) systemLogsPanel.style.display = 'none';
-          if (cleanupBlock) cleanupBlock.style.display = 'none';
-          toggleAutoRefreshLogs(false);
-      } else if (role === 'admin') {
-          if (alarmContainer) alarmContainer.style.display = 'flex';
-          if (playbackPanel) playbackPanel.style.display = 'block';
-          if (storagePanel) storagePanel.style.display = 'block';
-          if (superadminPanel) superadminPanel.style.display = 'none';
-          if (systemLogsPanel) systemLogsPanel.style.display = 'none';
-          if (cleanupBlock) cleanupBlock.style.display = 'none';
-          toggleAutoRefreshLogs(false);
-          storageStatsIntervalId = setInterval(fetchStorageStats, 20000);
-          nvrDetectionAutoRefreshIntervalId = setInterval(() => {
-            const camSelect = document.getElementById('camSelect');
-            const cam = camSelect ? camSelect.value : null;
-            if (cam && selectedNVRDate) {
-              loadDetectionEvents(cam, selectedNVRDate);
-            }
-          }, 15000);
-          setTimeout(() => {
-            fetchRecordings();
-            fetchStorageStats();
-          }, 30);
-      } else if (role === 'superadmin') {
-          if (alarmContainer) alarmContainer.style.display = 'flex';
-          if (playbackPanel) playbackPanel.style.display = 'block';
-          if (storagePanel) storagePanel.style.display = 'block';
-          if (superadminPanel) superadminPanel.style.display = 'block';
-          if (systemLogsPanel) systemLogsPanel.style.display = 'block';
-          if (cleanupBlock) cleanupBlock.style.display = 'block';
+  function stopPlaybackForViewLeave() {
+    if (typeof historyPlayer !== 'undefined' && historyPlayer) {
+      try { historyPlayer.pause(); } catch (e) {}
+    }
+    continuousPlayback = false;
+    if (typeof preloadNextPlayer !== 'undefined' && preloadNextPlayer) {
+      try { preloadNextPlayer.pause(); preloadNextPlayer.removeAttribute('src'); preloadNextPlayer.load(); } catch (e) {}
+      currentlyPreloadingNext = null;
+    }
+    if (typeof preloadPrevPlayer !== 'undefined' && preloadPrevPlayer) {
+      try { preloadPrevPlayer.pause(); preloadPrevPlayer.removeAttribute('src'); preloadPrevPlayer.load(); } catch (e) {}
+      currentlyPreloadingPrev = null;
+    }
+    const badge = document.getElementById('nvr-buffer-status');
+    if (badge) badge.style.display = 'none';
+  }
+  window.stopPlaybackForViewLeave = stopPlaybackForViewLeave;
 
-          storageStatsIntervalId = setInterval(fetchStorageStats, 20000);
-          nvrDetectionAutoRefreshIntervalId = setInterval(() => {
-            const camSelect = document.getElementById('camSelect');
-            const cam = camSelect ? camSelect.value : null;
-            if (cam && selectedNVRDate) {
-              loadDetectionEvents(cam, selectedNVRDate);
-            }
-          }, 15000);
-          superadminLogsIntervalId = setInterval(() => {
-            const panel = document.getElementById('superadmin-panel');
-            if (currentUserRole === 'superadmin' && panel && panel.style.display !== 'none' && panel.offsetParent !== null) {
-              fetchSuperadminLogs();
-            }
-          }, 15000);
-
-          // Micro-stagger primary and secondary views to allow login DOM transition to paint with 0ms input delay
-          setTimeout(() => {
-            fetchRecordings();
-            fetchStorageStats();
-          }, 30);
-
-          setTimeout(() => {
-            fetchSuperadminLogs();
-            updateUsernameSuggestions();
-            fetchAudioLibrary();
-            fetchAudioConfig();
-          }, 80);
-
-          setTimeout(() => {
-            fetchSystemLogs();
-            fetchStorageCleanupLogs();
-          }, 180);
+  const VIEW_HOOKS = {
+    live: {
+      enter() { startLiveStreams(); },
+      leave() { stopLiveStreams(); }
+    },
+    playback: {
+      enter() {
+        if (currentUserRole !== 'admin' && currentUserRole !== 'superadmin') return;
+        const camSelect = document.getElementById('camSelect');
+        if (!recordingsIndex.length || lastRecordingsCam !== (camSelect ? camSelect.value : null)) {
+          fetchRecordings();
+        } else {
+          requestAnimationFrame(() => { drawNVRTimeline(); });
+        }
+        setViewInterval('events', () => {
+          const cam = camSelect ? camSelect.value : null;
+          if (activeView === 'playback' && cam && selectedNVRDate) loadDetectionEvents(cam, selectedNVRDate);
+        }, 15000);
+      },
+      leave() {
+        clearViewInterval('events');
+        stopPlaybackForViewLeave();
+        const jumpModal = document.getElementById('jump-modal');
+        if (jumpModal) jumpModal.style.display = 'none';
       }
+    },
+    storage: {
+      enter() {
+        if (currentUserRole !== 'admin' && currentUserRole !== 'superadmin') return;
+        fetchStorageStats();
+        if (currentUserRole === 'superadmin') fetchStorageCleanupLogs();
+        setViewInterval('storage', fetchStorageStats, 20000);
+      },
+      leave() { clearViewInterval('storage'); }
+    },
+    'system-logs': {
+      enter() {
+        if (currentUserRole !== 'superadmin') return;
+        fetchSystemLogs();
+        const checkbox = document.getElementById('autoRefreshLogs');
+        if (checkbox && checkbox.checked) toggleAutoRefreshLogs(true);
+      },
+      leave() { if (logsIntervalId) { clearInterval(logsIntervalId); logsIntervalId = null; } }
+    },
+    users: {
+      enter() { if (currentUserRole === 'superadmin') updateUsernameSuggestions(); }
+    },
+    'activity-logs': {
+      enter() {
+        if (currentUserRole !== 'superadmin') return;
+        fetchSuperadminLogs();
+        setViewInterval('activity', () => { if (activeView === 'activity-logs') fetchSuperadminLogs(); }, 15000);
+      },
+      leave() { clearViewInterval('activity'); }
+    },
+    audio: {
+      enter() {
+        if (currentUserRole !== 'superadmin') return;
+        fetchAudioLibrary();
+        fetchAudioConfig();
+      }
+    },
+    about: {}
+  };
+
+  function navigateTo(view, options = {}) {
+    if (!currentUserRole) return;
+    const role = currentUserRole;
+    if (!userCanView(view, role)) view = defaultViewForRole(role);
+    if (activeView === view && !options.force) return;
+
+    if (activeView && VIEW_HOOKS[activeView] && typeof VIEW_HOOKS[activeView].leave === 'function') {
+      try { VIEW_HOOKS[activeView].leave(); } catch (e) { console.warn(e); }
+    }
+    document.querySelectorAll('.view[data-view]').forEach(section => {
+      section.hidden = section.dataset.view !== view;
+    });
+    document.querySelectorAll('.nav-item[data-view]').forEach(link => {
+      if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+      link.classList.toggle('active', link.dataset.view === view);
+    });
+
+    activeView = view;
+    if (options.updateHash !== false) {
+      try { history.replaceState(null, '', `#${view}`); } catch (e) { location.hash = view; }
+    }
+    if (VIEW_HOOKS[view] && typeof VIEW_HOOKS[view].enter === 'function') {
+      try { VIEW_HOOKS[view].enter(); } catch (e) { console.warn(e); }
+    }
+  }
+  window.navigateTo = navigateTo;
+
+  window.addEventListener('hashchange', () => {
+    if (!currentUserRole) return;
+    const view = (location.hash || '').replace(/^#\/?/, '');
+    if (view) navigateTo(view, { updateHash: false });
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!currentUserRole) return;
+    if (document.hidden) {
+      if (activeView === 'live') pauseLiveStreamsForPlayback();
+    } else if (activeView === 'live') {
+      resumeLiveStreamsAfterPlayback();
+    }
+  });
+
+  function applyPermissions(role) {
+    currentUserRole = role;
+    const overlay = document.getElementById('login-overlay');
+    const mainContent = document.getElementById('main-content');
+    if (overlay) overlay.style.display = 'none';
+    if (mainContent) mainContent.hidden = false;
+
+    const badge = document.getElementById('user-badge');
+    if (badge) badge.textContent = String(role || '').toUpperCase();
+
+    document.querySelectorAll('.nav-item[data-view]').forEach(link => {
+      const allowed = (link.dataset.roles || '').split(',').map(s => s.trim()).includes(role);
+      link.hidden = !allowed;
+    });
+
+    // Reset idle activity timer & clear any lingering intervals
+    lastUserActivity = Date.now();
+    if (storageStatsIntervalId) { clearInterval(storageStatsIntervalId); storageStatsIntervalId = null; }
+    if (superadminLogsIntervalId) { clearInterval(superadminLogsIntervalId); superadminLogsIntervalId = null; }
+    if (nvrDetectionAutoRefreshIntervalId) { clearInterval(nvrDetectionAutoRefreshIntervalId); nvrDetectionAutoRefreshIntervalId = null; }
+    if (typeof logsIntervalId !== 'undefined' && logsIntervalId) { clearInterval(logsIntervalId); logsIntervalId = null; }
+    clearAllViewIntervals();
+
+    const alarmContainer = document.getElementById('alarm-container');
+    if (alarmContainer) alarmContainer.style.display = role === 'guest' ? 'none' : 'flex';
+    const cleanupBlock = document.getElementById('auto-cleanup-block');
+    if (cleanupBlock) cleanupBlock.style.display = role === 'superadmin' ? 'block' : 'none';
+
+    const requested = (location.hash || '').replace(/^#\/?/, '');
+    navigateTo(userCanView(requested, role) ? requested : defaultViewForRole(role), { force: true });
   }
 
   function parseLogTimestampMs(ts) {
@@ -2231,10 +2487,10 @@ async function actionDeleteAccount(username) {
       const badgeClass = actionBadgeMap[actionKey] || 'badge-other';
       return `
         <tr>
-          <td style="color:#aaa">${log.timestamp || '-'}</td>
-          <td style="font-weight:600; color:#fff">${log.username || '-'}</td>
-          <td><span style="color:var(--accent-2)">${log.role || '-'}</span></td>
-          <td><span class="${badgeClass}">${log.action || '-'}</span></td>
+          <td style="color:#aaa">${escapeHtml(log.timestamp || '-')}</td>
+          <td style="font-weight:600; color:#fff">${escapeHtml(log.username || '-')}</td>
+          <td><span style="color:var(--accent-2)">${escapeHtml(log.role || '-')}</span></td>
+          <td><span class="${badgeClass}">${escapeHtml(log.action || '-')}</span></td>
         </tr>
       `;
     }).join('');
@@ -2374,9 +2630,15 @@ async function actionDeleteAccount(username) {
         _cachedWrapperRect = timelineWrapper.getBoundingClientRect();
       }
 
+      let resizeRedrawTimer = null;
       window.addEventListener('resize', () => {
+        if (!timelineWrapper.clientWidth) return;
         cacheTimelineDimensions();
         if (track) track.style.width = `${_cachedTrackW}px`;
+        clearTimeout(resizeRedrawTimer);
+        resizeRedrawTimer = setTimeout(() => {
+          if (activeView === 'playback') drawNVRTimeline();
+        }, 120);
       });
 
       timelineWrapper.addEventListener('mousedown', (e) => {
@@ -2598,14 +2860,11 @@ async function actionDeleteAccount(username) {
   historyPlayer.addEventListener('pause', () => {
     if (!historyPlayer.ended) {
       continuousPlayback = false;
-      resumeLiveStreamsAfterPlayback();
     }
   });
   historyPlayer.addEventListener('ended', () => {
     if (continuousPlayback) {
       playNextInQueue();
-    } else {
-      resumeLiveStreamsAfterPlayback();
     }
   });
   historyPlayer.addEventListener('seeked', () => {
@@ -2649,8 +2908,15 @@ async function actionDeleteAccount(username) {
     // Check if failure is due to 401/403 session expiration or 425 ongoing recording
     fetch(historyPlayer.src, { method: 'HEAD' })
       .then(res => {
-        if (res.status === 401 || res.status === 403) {
-          triggerSessionExpired('⚠️ Sesi Anda telah berakhir. Silakan login kembali untuk memutar rekaman.');
+        if (res.status === 401) {
+          triggerSessionExpired('Sesi Anda telah berakhir. Silakan login kembali untuk memutar rekaman.');
+          return;
+        }
+        if (res.status === 403) {
+          if (selectedRecording) {
+            playingNowSpan.innerText = `Akses rekaman ditolak untuk peran saat ini`;
+            playingNowSpan.style.color = '#ff6b6b';
+          }
           return;
         }
         if (res.status === 425) {
@@ -2676,25 +2942,27 @@ async function actionDeleteAccount(username) {
   async function handleLogin() {
     const user = document.getElementById('username').value;
     const pass = document.getElementById('password').value;
-
-    const res = await fetch('/api/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: user, password: pass })
-    });
-
-    const data = await res.json();
-    if (data.success) {
-        lastUserActivity = Date.now();
-        const errEl = document.getElementById('login-error');
-        if (errEl) errEl.style.display = 'none';
-        applyPermissions(data.role);
-    } else {
-        const errEl = document.getElementById('login-error');
-        if (errEl) {
-          errEl.innerText = data.message;
+    const errEl = document.getElementById('login-error');
+    try {
+      const res = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: user, password: pass })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+          lastUserActivity = Date.now();
+          if (errEl) errEl.style.display = 'none';
+          applyPermissions(data.role);
+      } else if (errEl) {
+          errEl.innerText = data.message || 'Login gagal.';
           errEl.style.display = 'block';
-        }
+      }
+    } catch (e) {
+      if (errEl) {
+        errEl.innerText = 'Terjadi kesalahan jaringan.';
+        errEl.style.display = 'block';
+      }
     }
   }
 
@@ -2768,7 +3036,10 @@ async function actionDeleteAccount(username) {
       }
 
       if (shouldEnable) {
-          logsIntervalId = setInterval(fetchSystemLogs, 5000);
+          logsIntervalId = setInterval(() => {
+              if (document.hidden || activeView !== 'system-logs' || !currentUserRole) return;
+              fetchSystemLogs();
+          }, 5000);
       }
   }
 
@@ -2777,11 +3048,12 @@ async function actionDeleteAccount(username) {
       if (!el) return;
       try {
           const res = await fetch('/api/cleanup-log');
+          if (!checkAuthStatus(res)) return;
           const data = await res.json();
           if (data.success) {
               const logsText = data.logs || '';
               if (!logsText.trim()) {
-                  el.innerHTML = '<div style="color: #6272a4; text-align: center; padding: 20px 0; font-style: italic;">Belum ada aktivitas pembersihan.</div>';
+                  el.innerHTML = '<div style="color: var(--ink-2); text-align: center; padding: 20px 0; font-style: italic;">Belum ada aktivitas pembersihan.</div>';
                   return;
               }
               
@@ -2793,7 +3065,7 @@ async function actionDeleteAccount(username) {
                   // Parse timestamp: [YYYY-MM-DD HH:MM:SS]
                   const match = line.match(/^\[([^\]]+)\]\s*(.*)$/);
                   if (match) {
-                      const timeStr = match[1];
+                      const timeStr = escapeHtml(match[1]);
                       const message = match[2];
                       
                       let cardStyle = "padding: 8px 12px; border-radius: 8px; font-size: 11px; display: flex; flex-direction: column; gap: 4px; border: 1px solid ";
@@ -2806,7 +3078,7 @@ async function actionDeleteAccount(username) {
                       
                       if (message.includes("Storage Alert")) {
                           typeLabel = "STORAGE ALERT";
-                          typeColor = "#ff5555";
+                          typeColor = "#e53935";
                           borderColor = "rgba(255, 85, 85, 0.25)";
                           bgColor = "rgba(255, 85, 85, 0.05)";
                           iconSvg = `
@@ -2818,7 +3090,7 @@ async function actionDeleteAccount(username) {
                           `;
                       } else if (message.includes("Deleted old recording")) {
                           typeLabel = "CLEANUP";
-                          typeColor = "#60a5fa";
+                          typeColor = "#1976d2";
                           borderColor = "rgba(96, 165, 250, 0.2)";
                           bgColor = "rgba(96, 165, 250, 0.03)";
                           iconSvg = `
@@ -2831,7 +3103,7 @@ async function actionDeleteAccount(username) {
                           `;
                       } else if (message.includes("Auto-cleanup complete") || message.includes("cleanup complete")) {
                           typeLabel = "CLEANUP COMPLETE";
-                          typeColor = "#50fa7b";
+                          typeColor = "#2e7d32";
                           borderColor = "rgba(80, 250, 123, 0.25)";
                           bgColor = "rgba(80, 250, 123, 0.05)";
                           iconSvg = `
@@ -2842,7 +3114,7 @@ async function actionDeleteAccount(username) {
                           `;
                       } else {
                           typeLabel = "SYSTEM INFO";
-                          typeColor = "#bd93f9";
+                          typeColor = "#6a5acd";
                           borderColor = "rgba(189, 147, 249, 0.2)";
                           bgColor = "rgba(189, 147, 249, 0.03)";
                           iconSvg = `
@@ -2858,35 +3130,35 @@ async function actionDeleteAccount(username) {
                       if (message.includes("Deleted old recording:")) {
                           const fileMatch = message.match(/Deleted old recording:\s*(\S+)\s*\(([^)]+)\)/);
                           if (fileMatch) {
-                              const filename = fileMatch[1];
-                              const sizeFreed = fileMatch[2];
-                              formattedMsg = `Deleted <span style="color: #f1fa8c; font-family: monospace;">${filename}</span> <span style="background: rgba(96, 165, 250, 0.15); color: #9fd9ff; padding: 1px 6px; border-radius: 4px; font-size: 10px; margin-left: 6px; font-weight: 500;">${sizeFreed}</span>`;
+                              const filename = escapeHtml(fileMatch[1]);
+                              const sizeFreed = escapeHtml(fileMatch[2]);
+                              formattedMsg = `Deleted <span style="color: var(--accent-1-dark); font-family: monospace;">${filename}</span> <span style="background: rgba(96, 165, 250, 0.15); color: var(--accent-1-dark); padding: 1px 6px; border-radius: 4px; font-size: 10px; margin-left: 6px; font-weight: 500;">${sizeFreed}</span>`;
                           }
                       } else if (message.includes("Auto-cleanup complete")) {
                           const spaceMatch = message.match(/Successfully freed\s*(\S+\s*[a-zA-Z]+)\s*by deleting\s*(\d+)\s*file\(s\)/);
                           if (spaceMatch) {
-                              const freedSpace = spaceMatch[1];
-                              const numFiles = spaceMatch[2];
-                              formattedMsg = `Cleanup finished. Freed <span style="color: #50fa7b; font-weight: 600;">${freedSpace}</span> by removing <span style="color: #f1fa8c;">${numFiles} file(s)</span>.`;
+                              const freedSpace = escapeHtml(spaceMatch[1]);
+                              const numFiles = escapeHtml(spaceMatch[2]);
+                              formattedMsg = `Cleanup finished. Freed <span style="color: var(--success); font-weight: 600;">${freedSpace}</span> by removing <span style="color: #f1fa8c;">${numFiles} file(s)</span>.`;
                           }
                       }
                       
                       html += `
-                          <div style="${cardStyle} ${borderColor}; background: ${bgColor}; color: #f8f8f2;">
+                          <div style="${cardStyle} ${borderColor}; background: ${bgColor}; color: var(--ink-1);">
                               <div style="display: flex; justify-content: space-between; align-items: center; font-size: 10px;">
                                   <div style="${titleStyle} color: ${typeColor}; letter-spacing: 0.5px;">
                                       ${iconSvg}
                                       <span>${typeLabel}</span>
                                   </div>
-                                  <div style="color: #6272a4;">${timeStr}</div>
+                                  <div style="color: var(--ink-2);">${timeStr}</div>
                               </div>
-                              <div style="line-height: 1.4; color: #dbe7ff;">${formattedMsg}</div>
+                              <div style="line-height: 1.4; color: var(--ink-1);">${formattedMsg}</div>
                           </div>
                       `;
                   } else {
                       html += `
-                          <div style="padding: 6px 12px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); border-radius: 6px; color: #a9b7c6; font-size: 11px;">
-                              ${line}
+                          <div style="padding: 6px 12px; background: var(--panel-2); border: 1px solid var(--stroke-2); border-radius: 6px; color: var(--ink-1); font-size: 11px;">
+                              ${escapeHtml(line)}
                           </div>
                       `;
                   }
@@ -2914,9 +3186,13 @@ async function actionDeleteAccount(username) {
   }
 
   window.addEventListener('DOMContentLoaded', async () => {
-      const res = await fetch('/api/check-session');
-      const data = await res.json();
-      if (data.loggedIn) {
-          applyPermissions(data.user.role);
+      try {
+          const res = await fetch('/api/check-session');
+          const data = await res.json();
+          if (data.loggedIn) {
+              applyPermissions(data.user.role);
+          }
+      } catch (e) {
+          console.warn('Gagal memeriksa sesi:', e);
       }
   });

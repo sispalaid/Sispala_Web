@@ -4,17 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SISPALA WEB CCTV MONITORING</title>
-  
+
   <link rel="icon" type="image/png" href="./Logo_Sispala.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="preconnect" href="https://cdn.plyr.io">
-  <link rel="preconnect" href="https://cdnjs.cloudflare.com">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=3">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=JetBrains+Mono:wght@500&display=swap" />
   <link rel="preload" as="image" href="./Logo_UNS.png">
-  <script src="hls.min.js" defer></script>
-  
+  <script src="hls.min.js?v=2" defer></script>
+
 </head>
 <body>
 <script>
@@ -63,15 +61,15 @@
           </svg>
         </span>
       </div>
-      <button type="submit" class="btn-login">Login</button> 
+      <button type="submit" class="btn-login">Login</button>
       <button type="button" onclick="loginAsGuest()" style="background: transparent; border: 1.5px solid var(--accent-1); color: var(--accent-1-dark); margin-top: 8px; width: 100%; padding: 11px; border-radius: 10px; font-weight: 700; cursor: pointer; text-transform: uppercase; letter-spacing: 1px; font-size: 12px;">LOG IN AS GUEST</button>
-      
+
       <div id="login-error" style="color: var(--accent-3); font-size:12px; margin-top:10px;"></div>
     </form>
   </div>
 </div>
 
-<div id="main-content">
+<div id="main-content" hidden>
 
 <header class="project-header">
   <div class="brand-container">
@@ -81,6 +79,7 @@
       <p class="team-by">By: SISPALA</p>
     </div>
     <div class="top-right-logout">
+      <span id="user-badge" class="user-badge"></span>
       <button id="themeToggleBtn" class="theme-toggle js-theme-toggle" onclick="toggleTheme()" type="button" title="Toggle theme">
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>Dark</span>
       </button>
@@ -89,17 +88,38 @@
   </div>
 </header>
 
-<div class="grid" id="video-grid"></div>
+<div class="app-shell">
+  <aside class="sidebar" aria-label="Main navigation">
+    <div class="sidebar-brand">SISPALA NVR</div>
+    <nav class="sidebar-nav">
+      <a class="nav-item" href="#live" data-view="live" data-roles="guest,admin,superadmin">Live View</a>
+      <a class="nav-item" href="#playback" data-view="playback" data-roles="admin,superadmin">Playback</a>
+      <a class="nav-item" href="#storage" data-view="storage" data-roles="admin,superadmin">Storage</a>
+      <a class="nav-item" href="#system-logs" data-view="system-logs" data-roles="superadmin">System Logs</a>
+      <a class="nav-item" href="#users" data-view="users" data-roles="superadmin">Users</a>
+      <a class="nav-item" href="#activity-logs" data-view="activity-logs" data-roles="superadmin">Activity Logs</a>
+      <a class="nav-item" href="#audio" data-view="audio" data-roles="superadmin">Audio Library</a>
+      <a class="nav-item" href="#about" data-view="about" data-roles="guest,admin,superadmin">About</a>
+    </nav>
+  </aside>
 
-<div class="mid-alarm-container" id="alarm-container" style="display: flex; gap: 15px; justify-content: center; align-items: center;">
-  <button id="alarmToggle" class="btn-alarm" onclick="toggleAlarm()">BUNYIKAN ALARM (CH 1)</button>
-  <button id="sirineToggle" class="btn-alarm" onclick="toggleSirine()">BUNYIKAN SIRINE (CH 2)</button>
-</div>
+  <main class="view-host">
+    <section class="view" id="view-live" data-view="live" hidden>
+      <h2 class="view-title">Live View</h2>
+      <div class="grid" id="video-grid"></div>
 
-<p id="alarm-status-msg" style="text-align: center; margin-top: 10px; font-weight: bold; min-height: 20px;"></p>
+      <div class="mid-alarm-container" id="alarm-container" style="display: flex; gap: 15px; justify-content: center; align-items: center;">
+        <button id="alarmToggle" class="btn-alarm" onclick="toggleAlarm()">BUNYIKAN ALARM (CH 1)</button>
+        <button id="sirineToggle" class="btn-alarm" onclick="toggleSirine()">BUNYIKAN SIRINE (CH 2)</button>
+      </div>
 
-<div class="playback-panel" id="playback-panel">
-  <div class="playback-header">
+      <p id="alarm-status-msg" style="text-align: center; margin-top: 10px; font-weight: bold; min-height: 20px;"></p>
+    </section>
+
+    <section class="view" id="view-playback" data-view="playback" hidden>
+      <h2 class="view-title">Playback</h2>
+      <div class="playback-panel" id="playback-panel">
+        <div class="playback-header">
     <h3 style="font-size: 15px; text-transform: uppercase; letter-spacing: 1.2px;">RECORDING PLAYBACK (NVR)</h3>
     <div class="playback-actions">
       <div class="playback-speed-wrap">
@@ -121,14 +141,14 @@
       <span id="playing-now" style="font-size: 12px; color: var(--ink-2);">Pilih file untuk diputar</span>
     </div>
   </div>
-  
+
   <div class="playback-container">
     <div class="playback-video-wrapper">
       <video id="historyPlayer" controls preload="metadata" playsinline style="width: 100%; border-radius: 8px;"></video>
       <!-- Hidden players for multi-buffering adjacent minutes (before & after) -->
       <video id="preloadPrevPlayer" preload="auto" muted playsinline style="display: none;"></video>
       <video id="preloadNextPlayer" preload="auto" muted playsinline style="display: none;"></video>
-      
+
       <!-- Unified NVR Timeline -->
       <div class="nvr-timeline-container">
         <div class="nvr-timeline-header">
@@ -168,7 +188,7 @@
         </div>
       </div>
     </div>
-    
+
     <div class="playback-list-wrapper">
       <label style="font-size: 12px; color: var(--ink-2); font-weight: 600;">Pilih Kamera:</label>
       <select id="camSelect" onchange="fetchRecordings()">
@@ -179,13 +199,14 @@
       </select>
 
       <button class="btn-refresh" onclick="fetchRecordings(true)">Refresh Daftar File</button>
-      
+
       <div class="file-list" id="fileList">
         <div style="padding:10px; color: var(--ink-2);">Memuat rekaman...</div>
       </div>
     </div>
   </div>
-</div>
+      </div>
+    </section>
 
 <div id="jump-modal" class="modal-overlay" role="dialog" aria-modal="true">
   <div class="modal">
@@ -233,7 +254,9 @@
   </div>
 </div>
 
-<div class="storage-panel" id="storage-panel">
+<section class="view" id="view-storage" data-view="storage" hidden>
+  <h2 class="view-title">Storage</h2>
+  <div class="storage-panel" id="storage-panel">
   <div class="storage-header">
     <div class="storage-title">STORAGE PROJECTION</div>
     <div id="storage-updated" class="storage-updated">Waiting for data...</div>
@@ -254,7 +277,7 @@
     <div>ETA: <span id="stat-eta">-</span></div>
   </div>
   <div id="storage-disks" class="storage-disks"></div>
-  
+
   <div id="auto-cleanup-block" style="margin-top: 20px; border-top: 1px solid var(--stroke-1); padding-top: 15px;">
     <div style="font-size: 11px; color: #9fd9ff; letter-spacing: 2px; text-transform: uppercase; font-weight: 600; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;">
       <span>AUTO-CLEANUP STATUS & LOGS</span>
@@ -264,11 +287,12 @@
   </div>
 </div>
 
-<div id="superadmin-panel" class="superadmin-panel" style="display: none; width: 100%; margin-top: 30px;">
-  <h3 style="color: var(--accent-1); border-bottom: 1px solid var(--stroke-1); padding-bottom: 8px; text-transform: uppercase; letter-spacing: 1px; font-size: 14px;">🛠️ Superadmin Management Console</h3>
-  
-  <div style="display: flex; flex-direction: column; gap: 20px; width: 100%; margin-top: 15px;">
-    
+</section>
+
+<section class="view" id="view-users" data-view="users" hidden>
+  <h2 class="view-title">Users</h2>
+  <div class="superadmin-panel" style="display: block; width: 100%; margin: 0;">
+
     <div class="superadmin-card" style="width: 100%; box-sizing: border-box;">
       <h4 style="color: #9bc1ff; font-size: 12px; margin-bottom: 10px;">REGISTER NEW ACCOUNT</h4>
       <form onsubmit="event.preventDefault(); createNewAccount();" style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; width: 100%;">
@@ -287,7 +311,7 @@
     <div class="superadmin-card" style="width: 100%; box-sizing: border-box;">
       <h4 style="color: var(--accent-2); font-size: 12px; margin-bottom: 10px;">REGISTERED USERS LIST</h4>
       <div style="margin-bottom: 12px; width: 100%;">
-        <input type="text" id="search-username" onkeyup="filterUserTable()" placeholder="Cari username..." 
+        <input type="text" id="search-username" onkeyup="filterUserTable()" placeholder="Cari username..."
         style="width: 100%; padding: 8px 12px; background: #111622; border: 1px solid var(--stroke-1); border-radius: 6px; color: #fff; font-size: 12px; box-sizing: border-box; outline: none;">
       </div>
       <div class="log-table-wrapper" style="max-height: 250px; overflow-y: auto; width: 100%;">
@@ -296,20 +320,24 @@
             <tr>
               <th>Username</th>
               <th>Role</th>
-              <th>Password</th>
               <th style="text-align: center;">Actions</th>
             </tr>
           </thead>
           <tbody id="table-users-body">
             <tr>
-              <td colspan="4" style="text-align:center; color:var(--ink-2); padding: 10px;">Memuat daftar pengguna...</td>
+              <td colspan="3" style="text-align:center; color:var(--ink-2); padding: 10px;">Memuat daftar pengguna...</td>
             </tr>
           </tbody>
         </table>
       </div>
       <div id="modify-account-msg" style="font-size:11px; margin-top:8px; text-align:center;"></div>
     </div>
-    
+  </div>
+</section>
+
+<section class="view" id="view-activity-logs" data-view="activity-logs" hidden>
+  <h2 class="view-title">Activity Logs</h2>
+  <div class="superadmin-panel" style="display: block; width: 100%; margin: 0;">
     <div class="superadmin-card" style="width: 100%; box-sizing: border-box;">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 10px;">
         <h4 style="color: #9bc1ff; font-size: 12px;">USER ACTIVITY LOGS</h4>
@@ -341,10 +369,15 @@
         </table>
       </div>
     </div>
+  </div>
+</section>
 
+<section class="view" id="view-audio" data-view="audio" hidden>
+  <h2 class="view-title">Audio Library</h2>
+  <div class="superadmin-panel" style="display: block; width: 100%; margin: 0;">
     <div class="superadmin-card" style="width: 100%; box-sizing: border-box;">
       <h4 style="color: var(--accent-1); font-size: 12px; margin-bottom: 15px; text-transform: uppercase; letter-spacing: 1px;">📢 AUDIO LIBRARY & SPEAKER CONSOLE</h4>
-      
+
       <!-- Part 1: Default Audio Settings (Volume + Alarm/Sirine Selector) -->
       <div style="display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 20px; border-bottom: 1px solid var(--stroke-2); padding-bottom: 15px;">
         <div style="flex: 1.5; min-width: 250px;">
@@ -354,14 +387,14 @@
             <span id="volumePercentVal" style="font-size: 12px; color: var(--accent-1); font-weight: bold; width: 40px; text-align: right;">100%</span>
           </div>
         </div>
-        
+
         <div style="flex: 1; min-width: 180px;">
           <label style="font-size: 11px; color: var(--ink-2); display: block; margin-bottom: 6px; font-weight: 600;">🔔 DEFAULT ALARM AUDIO (CH 1)</label>
           <select id="selectAlarmAudio" style="width: 100%; margin-bottom: 0;" onchange="updateAudioConfig()">
             <option value="Alarm.mpeg">Alarm.mpeg (Default)</option>
           </select>
         </div>
-        
+
         <div style="flex: 1; min-width: 180px;">
           <label style="font-size: 11px; color: var(--ink-2); display: block; margin-bottom: 6px; font-weight: 600;">🚨 DEFAULT SIRINE AUDIO (CH 2)</label>
           <select id="selectSirineAudio" style="width: 100%; margin-bottom: 0;" onchange="updateAudioConfig()">
@@ -385,7 +418,7 @@
         <h5 style="color: #9bc1ff; font-size: 11px; margin: 0; font-weight: 600;">AUDIO LIBRARY LIST</h5>
         <button onclick="fetchAudioLibrary()" style="font-size: 9px; padding: 2px 6px; background: var(--stroke-2); border: none; border-radius: 4px; color: #fff; cursor: pointer;">Refresh Library</button>
       </div>
-      
+
       <div class="log-table-wrapper" style="max-height: 250px; overflow-y: auto; width: 100%;">
         <table class="log-table" style="width: 100%; border-collapse: collapse; text-align: left; font-size: 12px;">
           <thead>
@@ -406,11 +439,12 @@
       </div>
       <div id="audio-console-msg" style="font-size: 11px; margin-top: 8px; text-align: center; font-weight: bold; color: var(--accent-1); min-height: 15px;"></div>
     </div>
-
   </div>
-</div>
+</section>
 
-<div id="system-logs-panel" class="storage-panel" style="display: none; margin-top: 30px; margin-bottom: 30px;">
+<section class="view" id="view-system-logs" data-view="system-logs" hidden>
+  <h2 class="view-title">System Logs</h2>
+  <div id="system-logs-panel" class="storage-panel">
   <div class="storage-header" style="flex-wrap: wrap; gap: 10px; border-bottom: 1px solid var(--stroke-1); padding-bottom: 12px; margin-bottom: 12px;">
     <div class="storage-title">System & Process Logs</div>
     <div class="playback-actions" style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
@@ -423,7 +457,7 @@
         <option value="cam3">Camera 3 Log (cam3.log)</option>
         <option value="cam4">Camera 4 Log (cam4.log)</option>
       </select>
-      
+
       <div id="logDateRangeContainer" style="display: flex; gap: 6px; align-items: center; border-left: 1px solid var(--stroke-2); padding-left: 10px; border-right: 1px solid var(--stroke-2); padding-right: 10px;">
         <span style="font-size: 11px; color: var(--ink-2);">Since:</span>
         <input type="date" id="logSinceDate" onchange="fetchSystemLogs()" style="width: auto; padding: 4px 8px; font-size: 11px; border-radius: 8px; border: 1px solid var(--stroke-2); background: #121a28; color: white;">
@@ -449,8 +483,11 @@
   </div>
   <pre id="system-logs-content" style="background: #080c14; border: 1px solid var(--stroke-1); border-radius: 12px; padding: 14px; max-height: 400px; overflow-y: auto; font-family: monospace; font-size: 11px; color: #a9b7c6; white-space: pre-wrap; word-break: break-all; text-align: left; margin: 0;"></pre>
 </div>
+</section>
 
-<div class="meta-panel">
+<section class="view" id="view-about" data-view="about" hidden>
+  <h2 class="view-title">About</h2>
+  <div class="meta-panel">
   <div class="meta-section" style="border-bottom: 1px solid var(--stroke-2); padding-bottom: 15px;">
     <p class="meta-label">Dosen Pembimbing</p>
     <p class="meta-value" style="display: flex; justify-content: center; gap: 30px; flex-wrap: wrap;">
@@ -461,7 +498,7 @@
 
   <div class="meta-section" style="padding-top: 5px;">
     <p class="meta-label">Tim Mahasiswa (9 Anggota)</p>
-    
+
     <div class="member-row">
       <div class="member-item">1. Ibnu Zarrar Rozin</div>
       <div class="member-item">2. Andreas Pradipa Edra Wisista</div>
@@ -492,8 +529,11 @@
   </div>
   <p class="copyright">&copy; 2026 SISPALA - Universitas Sebelas Maret. All Rights Reserved.</p>
 </footer>
-
-<script src="script.js"></script>
+</section>
+  </main>
 </div>
+</div>
+
+<script src="script.js?v=3"></script>
 </body>
 </html>
