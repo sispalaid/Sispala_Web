@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" href="./Logo_Sispala.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=8">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=JetBrains+Mono:wght@500&display=swap" />
   <link rel="preload" as="image" href="./Logo_UNS.png">
   <script src="hls.min.js?v=2" defer></script>
@@ -31,6 +31,7 @@
     document.documentElement.setAttribute('data-theme', next);
     try { localStorage.setItem('sispala-theme', next); } catch (e) {}
     updateThemeButtons(next);
+    if (typeof window.logActivity === 'function') window.logActivity('THEME_CHANGE', 'Tema diubah ke ' + next);
   }
   function updateThemeButtons(theme) {
     const moonHtml = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>Dark</span>';
@@ -122,6 +123,7 @@
         <div class="playback-header">
     <h3 style="font-size: 15px; text-transform: uppercase; letter-spacing: 1.2px;">RECORDING PLAYBACK (NVR)</h3>
     <div class="playback-actions">
+      <button type="button" class="btn-filter-toggle" id="togglePlaybackFilters" onclick="togglePlaybackFilters()" aria-expanded="true" aria-controls="playback-filters">Filters</button>
       <div class="playback-speed-wrap">
         <label for="playbackSpeedSelect" style="font-size: 11px; color: var(--ink-2); font-weight: 600;">Speed:</label>
         <select id="playbackSpeedSelect" onchange="changePlaybackSpeed(this.value)">
@@ -135,80 +137,183 @@
           <option value="10">10x</option>
         </select>
       </div>
-      <button class="btn-event-skip" onclick="jumpToPrevEvent()" title="Lompat ke deteksi sebelumnya">⏮ Prev Event</button>
-      <button class="btn-event-skip" onclick="jumpToNextEvent()" title="Lompat ke deteksi berikutnya">Next Event ⏭</button>
+      <button class="btn-event-skip" onclick="jumpToPrevEvent()" title="Lompat ke deteksi sebelumnya">Prev Event</button>
+      <button class="btn-event-skip" onclick="jumpToNextEvent()" title="Lompat ke deteksi berikutnya">Next Event</button>
       <button class="btn-jump" onclick="openJumpModal()">Jump to Time</button>
       <span id="playing-now" style="font-size: 12px; color: var(--ink-2);">Pilih file untuk diputar</span>
     </div>
   </div>
 
-  <div class="playback-container">
-    <div class="playback-video-wrapper">
-      <video id="historyPlayer" controls preload="metadata" playsinline style="width: 100%; border-radius: 8px;"></video>
-      <!-- Hidden players for multi-buffering adjacent minutes (before & after) -->
-      <video id="preloadPrevPlayer" preload="auto" muted playsinline style="display: none;"></video>
-      <video id="preloadNextPlayer" preload="auto" muted playsinline style="display: none;"></video>
+  <select id="camSelect" style="display:none;" aria-hidden="true" tabindex="-1">
+    <option value="cam1">cam1</option>
+    <option value="cam2">cam2</option>
+    <option value="cam3">cam3</option>
+    <option value="cam4">cam4</option>
+  </select>
 
-      <!-- Unified NVR Timeline -->
-      <div class="nvr-timeline-container">
-        <div class="nvr-timeline-header">
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <span id="nvr-timeline-date">Footage: -</span>
-            <span id="nvr-buffer-status" style="font-size: 10px; color: #58d68d; font-weight: 600; background: rgba(88, 214, 141, 0.12); padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(88, 214, 141, 0.3); display: none;">⚡ Pre-buffered next minute</span>
-          </div>
-          <div class="timeline-zoom-controls">
-            <span style="font-size: 10px; color: var(--ink-2); font-weight: 600; text-transform: uppercase;">Zoom:</span>
-            <button type="button" class="btn-zoom" data-zoom="24" onclick="setTimelineWindow(24)">24h</button>
-            <button type="button" class="btn-zoom" data-zoom="12" onclick="setTimelineWindow(12)">12h</button>
-            <button type="button" class="btn-zoom" data-zoom="6" onclick="setTimelineWindow(6)">6h</button>
-            <button type="button" class="btn-zoom" data-zoom="2" onclick="setTimelineWindow(2)">2h</button>
-            <button type="button" class="btn-zoom active" data-zoom="1" onclick="setTimelineWindow(1)">1h</button>
-            <button type="button" class="btn-zoom" data-zoom="0.5" onclick="setTimelineWindow(0.5)">30m</button>
-            <button type="button" class="btn-zoom" data-zoom="0.16666" onclick="setTimelineWindow(0.16666)">10m</button>
-          </div>
-        </div>
-        <div class="nvr-timeline-wrapper" id="nvrTimelineWrapper" title="Scroll mouse wheel on timeline to zoom in/out">
-          <div class="nvr-timeline-track-clip">
-            <div class="nvr-timeline-track" id="nvrTimelineTrack"></div>
-          </div>
-          <div class="nvr-timeline-playhead" id="nvrTimelinePlayhead">
-            <div class="nvr-playhead-badge" id="nvrPlayheadBadge">00:00:00</div>
-          </div>
-          <div class="nvr-hover-tooltip" id="nvrHoverTooltip">00:00:00</div>
-        </div>
-        <!-- Timeline Color Legend -->
-        <div class="nvr-legend-container">
-          <span class="nvr-legend-title">Legend:</span>
-          <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: linear-gradient(180deg, var(--accent-1), var(--accent-1-dark));"></span> Continuous</span>
-          <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #ff9800;"></span> Person</span>
-          <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #00e676;"></span> Vehicle</span>
-          <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #b388ff;"></span> Animal</span>
-          <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: linear-gradient(180deg, #ff9800 0% 25%, #00e676 25% 50%, #b388ff 50% 75%, #00e5ff 75% 100%);"></span> Multi-Object</span>
-          <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #ff4081;"></span> Other</span>
-        </div>
+  <div class="playback-workspace">
+    <aside class="playback-filters" id="playback-filters" aria-label="Filter rekaman">
+      <div class="playback-filters-header">
+        <span>FILTERS</span>
+        <button type="button" class="playback-filters-close" onclick="togglePlaybackFilters()" aria-label="Tutup filter">Tutup</button>
       </div>
-    </div>
+      <details class="filter-section" open>
+        <summary>Date Range</summary>
+        <div class="filter-section-body">
+          <select id="pbDateRange" onchange="handlePlaybackDateRangeChange()" aria-label="Rentang tanggal">
+            <option value="today">Hari ini (Today)</option>
+            <option value="yesterday">Kemarin (Yesterday)</option>
+            <option value="last7days" selected>7 hari terakhir</option>
+            <option value="last30days">30 hari terakhir</option>
+            <option value="custom">Rentang khusus</option>
+          </select>
+          <div id="pbCustomRange" class="custom-range-fields" hidden>
+            <label for="pbStartDate">Mulai</label>
+            <div class="date-time-pair">
+              <input type="date" id="pbStartDate" aria-label="Tanggal mulai">
+              <input type="time" id="pbStartTime" value="00:00" aria-label="Jam mulai">
+            </div>
+            <label for="pbEndDate">Selesai</label>
+            <div class="date-time-pair">
+              <input type="date" id="pbEndDate" aria-label="Tanggal selesai">
+              <input type="time" id="pbEndTime" value="23:59" aria-label="Jam selesai">
+            </div>
+          </div>
+        </div>
+      </details>
+      <details class="filter-section" open>
+        <summary>Cameras / Streams</summary>
+        <div class="filter-section-body filter-checkbox-list">
+          <label class="filter-check"><input type="checkbox" class="pb-cam-filter" value="cam1" checked> <span>CAM 01 - Pak Ramelan</span></label>
+          <label class="filter-check"><input type="checkbox" class="pb-cam-filter" value="cam2" checked> <span>CAM 02 - Pak Hendro</span></label>
+          <label class="filter-check"><input type="checkbox" class="pb-cam-filter" value="cam3" checked> <span>CAM 03 - Pak Anggoro</span></label>
+          <label class="filter-check"><input type="checkbox" class="pb-cam-filter" value="cam4" checked> <span>CAM 04 - Pak RT</span></label>
+          <div id="pbCameraError" class="filter-error" hidden>Pilih minimal satu kamera.</div>
+        </div>
+      </details>
+      <details class="filter-section" open>
+        <summary>Detections</summary>
+        <div class="filter-section-body">
+          <select id="pbDetectionFilter" aria-label="Filter deteksi">
+            <option value="all">Semua rekaman</option>
+            <option value="yes">Dengan deteksi</option>
+            <option value="no">Tanpa deteksi</option>
+          </select>
+        </div>
+      </details>
+      <details class="filter-section" open>
+        <summary>Detection Objects</summary>
+        <div class="filter-section-body">
+          <select id="pbLabelSelect" aria-label="Tambah objek deteksi">
+            <option value="">Tambah objek deteksi...</option>
+          </select>
+          <div id="pbLabelChips" class="filter-chips"></div>
+        </div>
+      </details>
+      <details class="filter-section" open>
+        <summary>Display</summary>
+        <div class="filter-section-body">
+          <label for="pbPageSize" class="filter-small-label">Item per halaman</label>
+          <select id="pbPageSize" aria-label="Item per halaman">
+            <option value="10">10</option>
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+          </select>
+        </div>
+      </details>
+      <div class="playback-filters-actions">
+        <button type="button" id="pbApplyFilters" class="btn-apply-filters" onclick="applyPlaybackFilters()">Apply Filters</button>
+        <button type="button" id="pbResetFilters" class="btn-reset-filters" onclick="resetPlaybackFilters()">Reset</button>
+      </div>
+    </aside>
 
-    <div class="playback-list-wrapper">
-      <label style="font-size: 12px; color: var(--ink-2); font-weight: 600;">Pilih Kamera:</label>
-      <select id="camSelect" onchange="fetchRecordings()">
-        <option value="cam1">CAM 01 - Pak Ramelan</option>
-        <option value="cam2">CAM 02 - Pak Hendro</option>
-        <option value="cam3">CAM 03 - Pak Anggoro</option>
-        <option value="cam4">CAM 04 - Pak RT</option>
-      </select>
+    <div class="playback-content">
+      <div id="playback-active-filters" class="active-filters" hidden></div>
+      <div class="playback-container">
+        <div class="playback-video-wrapper">
+          <video id="historyPlayer" controls preload="metadata" playsinline style="width: 100%; border-radius: 8px;"></video>
+          <!-- Hidden players for multi-buffering adjacent minutes (before & after) -->
+          <video id="preloadPrevPlayer" preload="auto" muted playsinline style="display: none;"></video>
+          <video id="preloadNextPlayer" preload="auto" muted playsinline style="display: none;"></video>
 
-      <button class="btn-refresh" onclick="fetchRecordings(true)">Refresh Daftar File</button>
+          <!-- Unified NVR Timeline -->
+          <div class="nvr-timeline-container">
+            <div class="nvr-timeline-header">
+              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <span id="nvr-timeline-cam" class="nvr-timeline-cam">CAM 01</span>
+                <span id="nvr-timeline-date">Footage: -</span>
+                <span id="nvr-buffer-status" style="font-size: 10px; color: #58d68d; font-weight: 600; background: rgba(88, 214, 141, 0.12); padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(88, 214, 141, 0.3); display: none;">Pre-buffered next minute</span>
+              </div>
+              <div class="timeline-zoom-controls">
+                <span style="font-size: 10px; color: var(--ink-2); font-weight: 600; text-transform: uppercase;">Zoom:</span>
+                <button type="button" class="btn-zoom" data-zoom="24" onclick="setTimelineWindow(24)">24h</button>
+                <button type="button" class="btn-zoom" data-zoom="12" onclick="setTimelineWindow(12)">12h</button>
+                <button type="button" class="btn-zoom" data-zoom="6" onclick="setTimelineWindow(6)">6h</button>
+                <button type="button" class="btn-zoom" data-zoom="2" onclick="setTimelineWindow(2)">2h</button>
+                <button type="button" class="btn-zoom active" data-zoom="1" onclick="setTimelineWindow(1)">1h</button>
+                <button type="button" class="btn-zoom" data-zoom="0.5" onclick="setTimelineWindow(0.5)">30m</button>
+                <button type="button" class="btn-zoom" data-zoom="0.16666" onclick="setTimelineWindow(0.16666)">10m</button>
+              </div>
+            </div>
+            <div class="nvr-timeline-wrapper" id="nvrTimelineWrapper" title="Scroll mouse wheel on timeline to zoom in/out">
+              <div class="nvr-timeline-track-clip">
+                <div class="nvr-timeline-track" id="nvrTimelineTrack"></div>
+              </div>
+              <div class="nvr-timeline-playhead" id="nvrTimelinePlayhead">
+                <div class="nvr-playhead-badge" id="nvrPlayheadBadge">00:00:00</div>
+              </div>
+              <div class="nvr-hover-tooltip" id="nvrHoverTooltip">00:00:00</div>
+            </div>
+            <!-- Timeline Color Legend -->
+            <div class="nvr-legend-container">
+              <span class="nvr-legend-title">Legend:</span>
+              <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: linear-gradient(180deg, var(--accent-1), var(--accent-1-dark));"></span> Continuous</span>
+              <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #ff9800;"></span> Person</span>
+              <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #00e676;"></span> Vehicle</span>
+              <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #b388ff;"></span> Animal</span>
+              <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: linear-gradient(180deg, #ff9800 0% 25%, #00e676 25% 50%, #b388ff 50% 75%, #00e5ff 75% 100%);"></span> Multi-Object</span>
+              <span class="nvr-legend-item"><span class="nvr-legend-swatch" style="background: #ff4081;"></span> Other</span>
+            </div>
+          </div>
+        </div>
 
-      <div class="file-list" id="fileList">
-        <div style="padding:10px; color: var(--ink-2);">Memuat rekaman...</div>
+        <div class="playback-list-wrapper">
+          <div class="playback-list-header">
+            <div>
+              <div class="playback-list-title">RECORDINGS</div>
+              <div id="playback-total-count" class="playback-total-count">Memuat...</div>
+            </div>
+            <button type="button" class="btn-refresh" id="refreshRecordingsBtn" onclick="refreshPlaybackList()">Refresh</button>
+          </div>
+          <div class="playback-list-controls">
+            <label for="playbackSortField" class="filter-small-label">Urutkan</label>
+            <select id="playbackSortField" onchange="applyPlaybackSort()" aria-label="Urutkan rekaman">
+              <option value="timestamp" selected>Waktu rekaman</option>
+              <option value="cam">Kamera</option>
+              <option value="filename">Nama file</option>
+              <option value="size">Ukuran file</option>
+            </select>
+            <button type="button" id="playbackSortOrderBtn" class="sort-order-btn" onclick="togglePlaybackSortOrder()" title="Ubah arah urutan">DESC</button>
+          </div>
+
+          <div class="file-list" id="fileList">
+            <div style="padding:10px; color: var(--ink-2);">Memuat rekaman...</div>
+          </div>
+          <div class="playback-pagination" id="playbackPagination" hidden>
+            <button type="button" id="pbPrevPage" onclick="changePlaybackPage(-1)">Prev</button>
+            <span id="pbPageInfo">Page 1 / 1</span>
+            <button type="button" id="pbNextPage" onclick="changePlaybackPage(1)">Next</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
       </div>
     </section>
 
-<div id="jump-modal" class="modal-overlay" role="dialog" aria-modal="true">
+    <div id="jump-modal" class="modal-overlay" role="dialog" aria-modal="true">
   <div class="modal">
     <div class="modal-header">
       <div class="modal-title">Jump To Time</div>
@@ -281,7 +386,7 @@
   <div id="auto-cleanup-block" style="margin-top: 20px; border-top: 1px solid var(--stroke-1); padding-top: 15px;">
     <div style="font-size: 11px; color: #9fd9ff; letter-spacing: 2px; text-transform: uppercase; font-weight: 600; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;">
       <span>AUTO-CLEANUP STATUS & LOGS</span>
-      <button onclick="fetchStorageCleanupLogs()" style="font-size: 9px; padding: 2px 6px; text-transform: none; letter-spacing: 0.5px;">Refresh Cleanup Logs</button>
+      <button onclick="fetchStorageCleanupLogs(true)" style="font-size: 9px; padding: 2px 6px; text-transform: none; letter-spacing: 0.5px;">Refresh Cleanup Logs</button>
     </div>
     <div id="storage-cleanup-log-container" style="background: #090e18; border: 1px solid var(--stroke-1); border-radius: 12px; padding: 12px; max-height: 180px; overflow-y: auto; text-align: left; margin: 0; display: flex; flex-direction: column; gap: 8px; box-shadow: inset 0 2px 8px rgba(0,0,0,0.5);"></div>
   </div>
@@ -339,34 +444,56 @@
   <h2 class="view-title">Activity Logs</h2>
   <div class="superadmin-panel" style="display: block; width: 100%; margin: 0;">
     <div class="superadmin-card" style="width: 100%; box-sizing: border-box;">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 10px;">
-        <h4 style="color: #9bc1ff; font-size: 12px;">USER ACTIVITY LOGS</h4>
-        <button onclick="fetchSuperadminLogs()" style="font-size:10px; padding:3px 8px;">Refresh Logs</button>
+      <div class="activity-header-row">
+        <div>
+          <h4 style="color: #9bc1ff; font-size: 12px; margin-bottom: 2px;">USER ACTIVITY LOGS</h4>
+          <p id="activity-log-count" class="activity-log-count">Memuat riwayat aktivitas...</p>
+        </div>
+        <button type="button" onclick="fetchSuperadminLogs({reset:true})" class="activity-refresh-btn">Refresh Logs</button>
       </div>
-      <div class="log-table-wrapper" style="max-height: 250px; overflow-y: auto; width: 100%;">
-        <table class="log-table" style="width: 100%;">
+      <div class="activity-log-toolbar">
+        <input type="search" id="log-search-input" class="activity-search-input" placeholder="Cari username, aksi, detail, IP..." oninput="debounceActivityLogSearch()" aria-label="Cari log aktivitas">
+        <select id="log-action-filter" class="activity-filter-select" onchange="fetchSuperadminLogs({reset:true})" aria-label="Filter kategori aksi">
+          <option value="all">Semua aksi</option>
+          <option value="auth">Autentikasi</option>
+          <option value="view">Navigasi tampilan</option>
+          <option value="playback">Playback &amp; filter</option>
+          <option value="alarm">Alarm &amp; sirine</option>
+          <option value="audio">Audio library</option>
+          <option value="account">Manajemen akun</option>
+          <option value="system">Sistem &amp; ekspor</option>
+        </select>
+      </div>
+      <div class="log-table-wrapper activity-log-wrapper" style="max-height: 420px; overflow-y: auto; width: 100%;">
+        <table class="log-table activity-log-table" style="width: 100%;">
           <thead>
             <tr>
               <th class="sortable sort-desc" id="th-log-timestamp" onclick="sortUserLogs('timestamp')" title="Klik untuk mengurutkan Waktu">
-                Timestamp <span class="sort-icon" id="sort-icon-timestamp">▼</span>
+                Timestamp <span class="sort-icon" id="sort-icon-timestamp">DESC</span>
               </th>
               <th class="sortable" id="th-log-username" onclick="sortUserLogs('username')" title="Klik untuk mengurutkan Username">
-                Username <span class="sort-icon" id="sort-icon-username">↕</span>
+                Username <span class="sort-icon" id="sort-icon-username"></span>
               </th>
               <th class="sortable" id="th-log-role" onclick="sortUserLogs('role')" title="Klik untuk mengurutkan Role">
-                Role <span class="sort-icon" id="sort-icon-role">↕</span>
+                Role <span class="sort-icon" id="sort-icon-role"></span>
               </th>
               <th class="sortable" id="th-log-action" onclick="sortUserLogs('action')" title="Klik untuk mengurutkan Action">
-                Action <span class="sort-icon" id="sort-icon-action">↕</span>
+                Action <span class="sort-icon" id="sort-icon-action"></span>
+              </th>
+              <th class="sortable" id="th-log-detail" onclick="sortUserLogs('detail')" title="Klik untuk mengurutkan Detail">
+                Detail <span class="sort-icon" id="sort-icon-detail"></span>
               </th>
             </tr>
           </thead>
           <tbody id="log-table-body">
             <tr>
-              <td colspan="4" style="text-align:center; color: var(--ink-2);">Memuat data log...</td>
+              <td colspan="5" style="text-align:center; color: var(--ink-2);">Memuat data log...</td>
             </tr>
           </tbody>
         </table>
+      </div>
+      <div class="activity-load-more-row">
+        <button type="button" id="log-load-more-btn" class="activity-load-more-btn" onclick="loadMoreActivityLogs()" style="display:none;">Muat lebih banyak riwayat</button>
       </div>
     </div>
   </div>
@@ -538,6 +665,6 @@
 </div>
 </div>
 
-<script src="script.js?v=5"></script>
+<script src="script.js?v=8"></script>
 </body>
 </html>

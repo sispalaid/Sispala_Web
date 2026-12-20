@@ -25,6 +25,39 @@ const streams = [
   let nvrDetectionAutoRefreshIntervalId = null;
   let cachedUserLogs = [];
   let currentLogSort = { column: 'timestamp', order: 'desc' };
+  let userLogsTotal = 0;
+  let userLogsHasMore = false;
+  let userLogsLoading = false;
+  let activitySearchTimer = null;
+
+  const CAMERA_NAMES = {
+    cam1: 'CAM 01 - Pak Ramelan',
+    cam2: 'CAM 02 - Pak Hendro',
+    cam3: 'CAM 03 - Pak Anggoro',
+    cam4: 'CAM 04 - Pak RT'
+  };
+  const CAMERA_SHORT = { cam1: 'CAM 01', cam2: 'CAM 02', cam3: 'CAM 03', cam4: 'CAM 04' };
+  let activeTimelineCam = 'cam1';
+  let availableRecordingDates = [];
+  let playbackFilterLabels = [];
+  let playbackLabelOptionsLoaded = false;
+  let appliedPlaybackFilters = {
+    dateRange: 'last7days',
+    startMs: null,
+    endMs: null,
+    cams: ['cam1', 'cam2', 'cam3', 'cam4'],
+    hasDetection: 'all',
+    labels: [],
+    pageSize: 20
+  };
+  let playbackPage = 1;
+  let playbackTotal = 0;
+  let playbackTotalPages = 1;
+  let playbackListItems = [];
+  let playbackListLoading = false;
+  let playbackInitialized = false;
+  let playbackSort = { field: 'timestamp', order: 'desc' };
+  let timelineLoadedCam = null;
   let activeView = null;
   const viewIntervals = new Map();
   let lastRecordingsCam = null;
@@ -37,6 +70,19 @@ const streams = [
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
   }
+
+  function logActivity(action, detail = '') {
+    if (!currentUserRole || !action) return;
+    try {
+      fetch('/api/activity', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        body: JSON.stringify({ action: String(action).toUpperCase(), detail: String(detail || '') })
+      }).catch(() => {});
+    } catch (e) {}
+  }
+  window.logActivity = logActivity;
 
   function setViewInterval(key, fn, ms) {
     clearViewInterval(key);
@@ -87,6 +133,7 @@ const streams = [
     if (typeof logsIntervalId !== 'undefined' && logsIntervalId) { clearInterval(logsIntervalId); logsIntervalId = null; }
     clearAllViewIntervals();
     activeView = null;
+    playbackInitialized = false;
 
     // Pause active video playback and live streams
     if (typeof historyPlayer !== 'undefined' && historyPlayer) {
@@ -214,7 +261,9 @@ const streams = [
     } catch (e) {}
   }
   function toggleFs(cell) {
-    if (fsElement() === cell) { exitFs(); } else { requestFs(cell); }
+    const entering = fsElement() !== cell;
+    if (window.logActivity) window.logActivity('FULLSCREEN_TOGGLE', (entering ? 'Masuk' : 'Keluar') + ' fullscreen kamera ' + (cell.id || ''));
+    if (!entering) { exitFs(); } else { requestFs(cell); }
   }
 
   function makeButton(cell) {
@@ -443,6 +492,7 @@ const streams = [
     if (sel && parseFloat(sel.value) !== currentPlaybackSpeed) {
       sel.value = String(currentPlaybackSpeed);
     }
+    logActivity('PLAYBACK_SPEED', `Kecepatan playback ${currentPlaybackSpeed}x${selectedRecording ? ' file=' + selectedRecording.name : ''}`);
   }
   window.changePlaybackSpeed = changePlaybackSpeed;
 
@@ -456,7 +506,7 @@ const streams = [
     if (historyPlayer && historyPlayer.currentTime < 45) {
       return;
     }
-    const cam = document.getElementById('camSelect').value;
+    const cam = (selectedRecording && selectedRecording.cam) || activeTimelineCam;
     const nextItem = (playbackIndex + 1 < playbackQueue.length) ? playbackQueue[playbackIndex + 1] : null;
 
     let bufferedLabels = [];
@@ -465,7 +515,7 @@ const streams = [
     if (preloadNextPlayer && nextItem) {
       if (nextItem.name !== currentlyPreloadingNext) {
         currentlyPreloadingNext = nextItem.name;
-        preloadNextPlayer.src = `/recordings/${cam}/${nextItem.name}`;
+        preloadNextPlayer.src = `/recordings/${nextItem.cam || cam}/${nextItem.name}`;
         preloadNextPlayer.load();
       }
       bufferedLabels.push(`${nextItem.name.slice(11, 16)} ▶`);
@@ -546,112 +596,532 @@ async function loginAsGuest() {
     }
   }
 
-  async function fetchRecordings(forceFresh = false) {
-    if (currentUserRole !== 'admin' && currentUserRole !== 'superadmin') {
+  function pad2(n) { return String(n).padStart(2, '0'); }
+  function formatLocalDate(date) {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  }
+  function startOfLocalDay(offsetDays = 0) {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays, 0, 0, 0, 0);
+  }
+  function computePlaybackPresetRange(preset) {
+    const todayStart = startOfLocalDay(0);
+    const tomorrowStart = startOfLocalDay(1);
+    if (preset === 'today') return { startMs: todayStart.getTime(), endMs: tomorrowStart.getTime() };
+    if (preset === 'yesterday') return { startMs: startOfLocalDay(-1).getTime(), endMs: todayStart.getTime() };
+    if (preset === 'last30days') return { startMs: startOfLocalDay(-30).getTime(), endMs: tomorrowStart.getTime() };
+    return { startMs: startOfLocalDay(-7).getTime(), endMs: tomorrowStart.getTime() };
+  }
+  function getSelectedPlaybackCamsFromControls() {
+    return Array.from(document.querySelectorAll('.pb-cam-filter:checked')).map(el => el.value);
+  }
+  function setCustomRangeDefaults() {
+    const startEl = document.getElementById('pbStartDate');
+    const endEl = document.getElementById('pbEndDate');
+    const startTimeEl = document.getElementById('pbStartTime');
+    const endTimeEl = document.getElementById('pbEndTime');
+    if (startEl && !startEl.value) startEl.value = formatLocalDate(startOfLocalDay(-7));
+    if (endEl && !endEl.value) endEl.value = formatLocalDate(startOfLocalDay(0));
+    if (startTimeEl && !startTimeEl.value) startTimeEl.value = '00:00';
+    if (endTimeEl && !endTimeEl.value) endTimeEl.value = '23:59';
+  }
+  function handlePlaybackDateRangeChange() {
+    const rangeEl = document.getElementById('pbDateRange');
+    const customEl = document.getElementById('pbCustomRange');
+    if (!rangeEl || !customEl) return;
+    const isCustom = rangeEl.value === 'custom';
+    customEl.hidden = !isCustom;
+    if (isCustom) setCustomRangeDefaults();
+  }
+  window.handlePlaybackDateRangeChange = handlePlaybackDateRangeChange;
+
+  function renderPlaybackLabelChips() {
+    const wrap = document.getElementById('pbLabelChips');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    playbackFilterLabels.forEach(label => {
+      const chip = document.createElement('span');
+      chip.className = 'filter-chip';
+      chip.textContent = label;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'x';
+      btn.title = 'Hapus filter ' + label;
+      btn.addEventListener('click', () => {
+        playbackFilterLabels = playbackFilterLabels.filter(l => l !== label);
+        renderPlaybackLabelChips();
+      });
+      chip.appendChild(btn);
+      wrap.appendChild(chip);
+    });
+  }
+  window.removePlaybackDraftLabel = function(label) {
+    playbackFilterLabels = playbackFilterLabels.filter(l => l !== label);
+    renderPlaybackLabelChips();
+  };
+
+  async function loadPlaybackLabelOptions() {
+    const select = document.getElementById('pbLabelSelect');
+    if (!select) return;
+    try {
+      const cams = getSelectedPlaybackCamsFromControls();
+      const res = await fetch(`/api/recordings/labels?cams=${encodeURIComponent(cams.join(','))}`);
+      if (!checkAuthStatus(res) || !res.ok) return;
+      const data = await res.json();
+      if (!data.success || !Array.isArray(data.labels)) return;
+      select.innerHTML = '<option value="">Tambah objek deteksi...</option>';
+      data.labels.forEach(item => {
+        const opt = document.createElement('option');
+        opt.value = item.label;
+        opt.textContent = `${item.label} (${item.count})`;
+        select.appendChild(opt);
+      });
+      playbackLabelOptionsLoaded = true;
+    } catch (e) {
+      console.warn('Gagal memuat label deteksi:', e);
+    }
+  }
+
+  function setPlaybackFiltersCollapsed(collapsed) {
+    const sidebar = document.getElementById('playback-filters');
+    const btn = document.getElementById('togglePlaybackFilters');
+    if (!sidebar) return;
+    sidebar.classList.toggle('collapsed', collapsed);
+    try { localStorage.setItem('playback_filters_collapsed', String(collapsed)); } catch (e) {}
+    if (btn) {
+      btn.setAttribute('aria-expanded', String(!collapsed));
+      btn.textContent = collapsed ? 'Tampilkan Filter' : 'Sembunyikan Filter';
+    }
+  }
+  function togglePlaybackFilters() {
+    const sidebar = document.getElementById('playback-filters');
+    if (!sidebar) return;
+    setPlaybackFiltersCollapsed(!sidebar.classList.contains('collapsed'));
+  }
+  window.togglePlaybackFilters = togglePlaybackFilters;
+
+  function initPlaybackFilterControls() {
+    const rangeEl = document.getElementById('pbDateRange');
+    if (!rangeEl) return;
+    rangeEl.value = 'last7days';
+    const customEl = document.getElementById('pbCustomRange');
+    if (customEl) customEl.hidden = true;
+    document.querySelectorAll('.pb-cam-filter').forEach(cb => { cb.checked = true; });
+    const detEl = document.getElementById('pbDetectionFilter');
+    if (detEl) detEl.value = 'all';
+    const pageEl = document.getElementById('pbPageSize');
+    if (pageEl) pageEl.value = '20';
+    const sortEl = document.getElementById('playbackSortField');
+    if (sortEl) sortEl.value = 'timestamp';
+    const orderBtn = document.getElementById('playbackSortOrderBtn');
+    if (orderBtn) orderBtn.textContent = 'DESC';
+    playbackFilterLabels = [];
+    renderPlaybackLabelChips();
+    const labelSelect = document.getElementById('pbLabelSelect');
+    if (labelSelect && !labelSelect.dataset.bound) {
+      labelSelect.dataset.bound = '1';
+      labelSelect.addEventListener('change', () => {
+        const value = labelSelect.value;
+        if (value && !playbackFilterLabels.includes(value)) {
+          playbackFilterLabels.push(value);
+          renderPlaybackLabelChips();
+        }
+        labelSelect.value = '';
+      });
+    }
+    let stored = null;
+    try { stored = localStorage.getItem('playback_filters_collapsed'); } catch (e) {}
+    const defaultCollapsed = stored !== null ? stored === 'true' : window.matchMedia('(max-width: 1100px)').matches;
+    setPlaybackFiltersCollapsed(defaultCollapsed);
+  }
+
+  function renderActivePlaybackFilters() {
+    const wrap = document.getElementById('playback-active-filters');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    const chips = [];
+    const f = appliedPlaybackFilters;
+    if (f.dateRange && f.dateRange !== 'last7days') {
+      const labelMap = { today: 'Hari ini', yesterday: 'Kemarin', last30days: '30 hari terakhir', custom: 'Rentang khusus' };
+      let dateLabel = labelMap[f.dateRange] || f.dateRange;
+      if (f.dateRange === 'custom' && f.startMs && f.endMs) {
+        const sd = new Date(f.startMs); const ed = new Date(f.endMs - 1000);
+        dateLabel = `${formatLocalDate(sd)} ${pad2(sd.getHours())}:${pad2(sd.getMinutes())} - ${formatLocalDate(ed)} ${pad2(ed.getHours())}:${pad2(ed.getMinutes())}`;
+      }
+      chips.push({ key: 'dateRange', label: 'Tanggal: ' + dateLabel });
+    }
+    if (f.cams.length < 4) {
+      f.cams.forEach(cam => chips.push({ key: 'cams', value: cam, label: 'Kamera: ' + (CAMERA_SHORT[cam] || cam) }));
+    }
+    if (f.hasDetection === 'yes') chips.push({ key: 'hasDetection', label: 'Dengan deteksi' });
+    if (f.hasDetection === 'no') chips.push({ key: 'hasDetection', label: 'Tanpa deteksi' });
+    (f.labels || []).forEach(label => chips.push({ key: 'label', value: label, label: 'Objek: ' + label }));
+    if (chips.length === 0) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    const prefix = document.createElement('span');
+    prefix.className = 'active-filters-label';
+    prefix.textContent = 'Filter aktif:';
+    wrap.appendChild(prefix);
+    chips.forEach(chipDef => {
+      const chip = document.createElement('span');
+      chip.className = 'filter-chip';
+      chip.textContent = chipDef.label;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'x';
+      btn.title = 'Hapus filter';
+      btn.addEventListener('click', () => removePlaybackFilter(chipDef.key, chipDef.value));
+      chip.appendChild(btn);
+      wrap.appendChild(chip);
+    });
+  }
+
+  function removePlaybackFilter(key, value) {
+    if (key === 'dateRange') {
+      const el = document.getElementById('pbDateRange');
+      if (el) el.value = 'last7days';
+      handlePlaybackDateRangeChange();
+    } else if (key === 'cams') {
+      document.querySelectorAll('.pb-cam-filter').forEach(cb => { cb.checked = true; });
+    } else if (key === 'hasDetection') {
+      const el = document.getElementById('pbDetectionFilter');
+      if (el) el.value = 'all';
+    } else if (key === 'label') {
+      playbackFilterLabels = playbackFilterLabels.filter(l => l !== value);
+      renderPlaybackLabelChips();
+    }
+    applyPlaybackFilters({ silent: false });
+  }
+
+  async function loadAvailableRecordingDates(cams, range = null) {
+    try {
+      const params = new URLSearchParams({ cams: (cams || []).join(',') });
+      if (range && range.startMs) params.set('startMs', String(range.startMs));
+      if (range && range.endMs) params.set('endMs', String(range.endMs));
+      const res = await fetch(`/api/recordings/dates?${params.toString()}`);
+      if (!checkAuthStatus(res) || !res.ok) return [];
+      const data = await res.json();
+      if (!data.success || !Array.isArray(data.dates)) return [];
+      return data.dates;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function readPlaybackFilterDraft() {
+    const rangeEl = document.getElementById('pbDateRange');
+    const dateRange = rangeEl ? rangeEl.value : 'last7days';
+    let startMs = null;
+    let endMs = null;
+    if (dateRange === 'custom') {
+      const sdEl = document.getElementById('pbStartDate');
+      const stEl = document.getElementById('pbStartTime');
+      const edEl = document.getElementById('pbEndDate');
+      const etEl = document.getElementById('pbEndTime');
+      if (!sdEl || !stEl || !edEl || !etEl || !sdEl.value || !edEl.value) {
+        return { error: 'Lengkapi tanggal mulai dan selesai untuk rentang khusus.' };
+      }
+      const [sy, sm, sday] = sdEl.value.split('-').map(Number);
+      const [sh, smin] = (stEl.value || '00:00').split(':').map(Number);
+      const [ey, em, eday] = edEl.value.split('-').map(Number);
+      const [eh, emin] = (etEl.value || '23:59').split(':').map(Number);
+      startMs = new Date(sy, sm - 1, sday, sh, smin, 0, 0).getTime();
+      endMs = new Date(ey, em - 1, eday, eh, emin, 59, 999).getTime() + 1;
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        return { error: 'Waktu selesai harus setelah waktu mulai.' };
+      }
+    } else {
+      const preset = computePlaybackPresetRange(dateRange);
+      startMs = preset.startMs;
+      endMs = preset.endMs;
+    }
+    const cams = getSelectedPlaybackCamsFromControls();
+    if (cams.length === 0) return { error: 'Pilih minimal satu kamera.' };
+    const detectionEl = document.getElementById('pbDetectionFilter');
+    const hasDetection = detectionEl ? detectionEl.value : 'all';
+    const pageEl = document.getElementById('pbPageSize');
+    const pageSize = Math.max(1, parseInt(pageEl ? pageEl.value : '20', 10) || 20);
+    return {
+      dateRange, startMs, endMs, cams,
+      hasDetection, labels: [...playbackFilterLabels], pageSize
+    };
+  }
+
+  async function applyPlaybackFilters(options = {}) {
+    if (currentUserRole !== 'admin' && currentUserRole !== 'superadmin') return;
+    const errEl = document.getElementById('pbCameraError');
+    const draft = readPlaybackFilterDraft();
+    if (draft.error) {
+      if (errEl) {
+        errEl.textContent = draft.error;
+        errEl.hidden = false;
+      }
       return;
     }
-    const cam = document.getElementById('camSelect').value;
-    fileListDiv.innerHTML = '<div style="padding:10px;">Searching...</div>';
-
-    if (lastRecordingsCam !== cam) {
+    if (errEl) errEl.hidden = true;
+    const previousCam = activeTimelineCam;
+    appliedPlaybackFilters = draft;
+    if (!draft.cams.includes(activeTimelineCam)) activeTimelineCam = draft.cams[0];
+    const camSelect = document.getElementById('camSelect');
+    if (camSelect) camSelect.value = activeTimelineCam;
+    playbackPage = 1;
+    await loadPlaybackLabelOptions();
+    await fetchPlaybackList();
+    const datesInRange = await loadAvailableRecordingDates(draft.cams, { startMs: draft.startMs, endMs: draft.endMs });
+    const dateStrings = datesInRange.map(d => d.date);
+    let targetDate = selectedNVRDate;
+    if (!targetDate || !dateStrings.includes(targetDate)) {
+      targetDate = dateStrings.length ? dateStrings[dateStrings.length - 1] : '';
+    }
+    if (!targetDate) {
       selectedNVRDate = '';
+      timelineLoadedCam = null;
+      recordingsIndex = [];
+      playbackQueue = [];
+      selectedRecording = null;
       nvrDetectionEvents = [];
       nvrFileSummaries = {};
-      selectedRecording = null;
-      playbackIndex = -1;
-      playbackQueue = [];
+      drawNVRTimeline();
+    } else {
+      selectedNVRDate = targetDate;
+      await loadTimelineDay(activeTimelineCam, targetDate);
     }
-    lastRecordingsCam = cam;
+    const allDates = await loadAvailableRecordingDates(draft.cams);
+    availableRecordingDates = allDates.map(d => d.date);
+    renderActivePlaybackFilters();
+    if (!options.silent) {
+      logActivity('FILTER_APPLY', `dateRange=${draft.dateRange}, cams=${draft.cams.join(',')}, detection=${draft.hasDetection}, labels=${(draft.labels || []).join('|') || '-'}, pageSize=${draft.pageSize}`);
+    }
+    if (window.matchMedia('(max-width: 1100px)').matches && !options.keepSidebarOpen) {
+      setPlaybackFiltersCollapsed(true);
+    }
+  }
+  window.applyPlaybackFilters = applyPlaybackFilters;
 
+  async function resetPlaybackFilters() {
+    initPlaybackFilterControls();
+    if (playbackFilterLabels.length) { playbackFilterLabels = []; renderPlaybackLabelChips(); }
+    await applyPlaybackFilters({ silent: true, keepSidebarOpen: false });
+    logActivity('FILTER_RESET', 'Mereset semua filter playback');
+  }
+  window.resetPlaybackFilters = resetPlaybackFilters;
+
+  function renderPlaybackList() {
+    if (!fileListDiv) return;
+    fileListDiv.innerHTML = '';
+    currentSelectedFileEl = null;
+    if (!Array.isArray(playbackListItems) || playbackListItems.length === 0) {
+      const note = document.createElement('div');
+      note.className = 'playback-empty-note';
+      const idxBuilding = Boolean(lastPlaybackIndexStatus && lastPlaybackIndexStatus.building);
+      note.textContent = idxBuilding ? 'Index rekaman sedang dibangun di server. Coba Refresh beberapa saat lagi.' : 'Tidak ada rekaman yang cocok dengan filter.';
+      fileListDiv.appendChild(note);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    playbackListItems.forEach(file => {
+      const item = document.createElement('div');
+      item.className = 'file-item';
+      item.dataset.filename = file.filename;
+      item.dataset.cam = file.cam;
+
+      const main = document.createElement('div');
+      main.className = 'file-item-main';
+      const d = new Date(file.timestampMs);
+      const timeSpan = document.createElement('span');
+      timeSpan.className = 'file-item-time';
+      timeSpan.textContent = `${formatLocalDate(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      const camSpan = document.createElement('span');
+      camSpan.className = 'file-item-cam';
+      camSpan.textContent = CAMERA_SHORT[file.cam] || file.cam;
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'file-item-name';
+      nameSpan.textContent = file.filename;
+      main.appendChild(timeSpan);
+      main.appendChild(document.createTextNode(' '));
+      main.appendChild(camSpan);
+      main.appendChild(nameSpan);
+      item.appendChild(main);
+
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'file-item-size';
+      sizeSpan.textContent = formatBytes(file.sizeBytes || 0);
+      item.appendChild(sizeSpan);
+
+      if (file.summary && Object.keys(file.summary).length > 0) {
+        updateFileItemBadge(item, { summary: file.summary });
+      }
+      if (selectedRecording && selectedRecording.cam === file.cam && selectedRecording.name === file.filename) {
+        item.classList.add('selected');
+        currentSelectedFileEl = item;
+      }
+      item.addEventListener('click', () => playRecordingFromList(file));
+      frag.appendChild(item);
+    });
+    fileListDiv.appendChild(frag);
+  }
+
+  let lastPlaybackIndexStatus = null;
+
+  async function fetchPlaybackList(options = {}) {
+    if (currentUserRole !== 'admin' && currentUserRole !== 'superadmin') return;
+    if (playbackListLoading) return;
+    playbackListLoading = true;
+    const f = appliedPlaybackFilters;
+    const totalEl = document.getElementById('playback-total-count');
+    const prevBtn = document.getElementById('pbPrevPage');
+    const nextBtn = document.getElementById('pbNextPage');
+    const pageInfo = document.getElementById('pbPageInfo');
+    const paginationEl = document.getElementById('playbackPagination');
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
     try {
-      const freshQuery = forceFresh ? '?fresh=1' : '';
-      const response = await fetch(`/api/recordings/${cam}${freshQuery}`);
-      if (!checkAuthStatus(response)) return;
-      if (!response.ok) {
-        fileListDiv.innerHTML = '<div style="padding:10px; color:orange;">Gagal memuat rekaman.</div>';
-        return;
-      }
-      const files = await response.json();
-      if (!Array.isArray(files)) {
-        fileListDiv.innerHTML = '<div style="padding:10px; color:orange;">Gagal memuat rekaman.</div>';
-        return;
-      }
-      recordingsIndex = files
-        .map((file) => ({ name: file, timestampMs: parseRecordingTimestamp(file) }))
-        .filter((file) => file.timestampMs !== null);
-      
-      recordingsIndex.sort((a, b) => a.timestampMs - b.timestampMs);
-
-      if (recordingsIndex.length === 0) {
-        fileListDiv.innerHTML = '<div style="padding:10px; color:orange;">Tidak ada rekaman ditemukan.</div>';
-        selectedNVRDate = '';
-        drawNVRTimeline();
-        return;
-      }
-
-      if (!selectedNVRDate) {
-        const latest = recordingsIndex[recordingsIndex.length - 1];
-        const latestDate = new Date(latest.timestampMs);
-        const yyyy = latestDate.getFullYear();
-        const mm = String(latestDate.getMonth() + 1).padStart(2, '0');
-        const dd = String(latestDate.getDate()).padStart(2, '0');
-        selectedNVRDate = `${yyyy}-${mm}-${dd}`;
-      }
-
-      // Filter files for selected date
-      playbackQueue = recordingsIndex.filter(file => {
-        const date = new Date(file.timestampMs);
-        const yyyy = date.getFullYear();
-        const mm = String(date.getMonth() + 1).padStart(2, '0');
-        const dd = String(date.getDate()).padStart(2, '0');
-        return `${yyyy}-${mm}-${dd}` === selectedNVRDate;
+      const params = new URLSearchParams({
+        cams: f.cams.join(','),
+        startMs: String(f.startMs),
+        endMs: String(f.endMs),
+        has_detection: f.hasDetection,
+        page: String(playbackPage),
+        limit: String(f.pageSize),
+        sort: playbackSort.field,
+        order: playbackSort.order
       });
-
-      // Fetch AI detection events for this date before rendering file list so all badges render immediately
-      await loadDetectionEvents(cam, selectedNVRDate, forceFresh);
-
-      // Render file list using DocumentFragment
-      fileListDiv.innerHTML = '';
-      if (playbackQueue.length === 0) {
-        fileListDiv.innerHTML = '<div style="padding:10px; color:orange;">Tidak ada rekaman untuk tanggal ini.</div>';
-      } else {
-        const frag = document.createDocumentFragment();
-        playbackQueue.forEach(file => {
-          const item = document.createElement('div');
-          item.className = 'file-item';
-          item.dataset.filename = file.name;
-          const date = new Date(file.timestampMs);
-          const timeStr = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-          item.innerText = `📁 ${timeStr} - ${file.name}`;
-
-          const summaryObj = nvrFileSummaries[file.name];
-          if (summaryObj && summaryObj.summary && Object.keys(summaryObj.summary).length > 0) {
-            updateFileItemBadge(item, summaryObj);
-          }
-
-          if (selectedRecording && selectedRecording.name === file.name) {
-            item.classList.add('selected');
-            currentSelectedFileEl = item;
-          }
-          item.onclick = () => selectRecording(cam, file.name, true);
-          frag.appendChild(item);
-        });
-
-        fileListDiv.appendChild(frag);
-
-        if (!selectedRecording && playbackQueue.length > 0) {
-          const firstFile = playbackQueue[0];
-          selectedRecording = { cam, name: firstFile.name, timestampMs: firstFile.timestampMs };
-          playbackIndex = 0;
-          updateSelectedUI(firstFile.name, false);
-          playingNowSpan.innerText = `Ready: ${cam} - ${firstFile.name}`;
-          playingNowSpan.style.color = '#9fd9ff';
-        }
+      if (f.labels && f.labels.length) params.set('labels', f.labels.join(','));
+      if (options.refresh) params.set('refresh', '1');
+      const res = await fetch(`/api/recordings/query?${params.toString()}`);
+      if (!checkAuthStatus(res)) return;
+      const data = await res.json();
+      if (!data.success) {
+        if (fileListDiv) fileListDiv.innerHTML = '<div class="playback-empty-note">Gagal memuat rekaman.</div>';
+        return;
       }
-    } catch (err) {
-      console.error(err);
-      fileListDiv.innerHTML = '<div style="padding:10px; color:red;">Gagal memuat rekaman.</div>';
+      lastPlaybackIndexStatus = data.indexing || null;
+      playbackListItems = data.recordings || [];
+      const pg = data.pagination || { page: 1, pages: 1, total: playbackListItems.length };
+      playbackTotal = Number(pg.total) || 0;
+      playbackTotalPages = Math.max(1, Number(pg.pages) || 1);
+      if (playbackPage > playbackTotalPages) playbackPage = playbackTotalPages;
+      if (totalEl) {
+        let text = `${playbackTotal.toLocaleString('id-ID')} rekaman`;
+        if (lastPlaybackIndexStatus && lastPlaybackIndexStatus.building) text += ' (index sedang diperbarui...)';
+        totalEl.textContent = text;
+      }
+      if (paginationEl) paginationEl.hidden = playbackTotalPages <= 1;
+      if (pageInfo) pageInfo.textContent = `Halaman ${playbackPage} / ${playbackTotalPages}`;
+      if (prevBtn) prevBtn.disabled = playbackPage <= 1;
+      if (nextBtn) nextBtn.disabled = playbackPage >= playbackTotalPages;
+      renderPlaybackList();
+    } catch (e) {
+      console.error('Gagal memuat daftar rekaman:', e);
+      if (fileListDiv) fileListDiv.innerHTML = '<div class="playback-empty-note">Koneksi error saat memuat rekaman.</div>';
+    } finally {
+      playbackListLoading = false;
     }
+  }
+  window.fetchPlaybackList = fetchPlaybackList;
+
+  async function refreshPlaybackList() {
+    logActivity('RECORDING_REFRESH', `Refresh daftar rekaman page=${playbackPage}`);
+    await fetchPlaybackList({ refresh: true });
+    await loadPlaybackLabelOptions();
+    if (selectedNVRDate && activeTimelineCam) {
+      await loadTimelineDay(activeTimelineCam, selectedNVRDate, true);
+      const allDates = await loadAvailableRecordingDates(appliedPlaybackFilters.cams);
+      availableRecordingDates = allDates.map(d => d.date);
+    }
+  }
+  window.refreshPlaybackList = refreshPlaybackList;
+
+  function changePlaybackPage(delta) {
+    const nextPage = Math.min(playbackTotalPages, Math.max(1, playbackPage + delta));
+    if (nextPage === playbackPage) return;
+    playbackPage = nextPage;
+    logActivity('FILTER_PAGE', `Pindah halaman rekaman ke ${playbackPage}`);
+    fetchPlaybackList();
+  }
+  window.changePlaybackPage = changePlaybackPage;
+
+  function applyPlaybackSort() {
+    const sortEl = document.getElementById('playbackSortField');
+    if (!sortEl) return;
+    playbackSort.field = sortEl.value || 'timestamp';
+    playbackSort.order = playbackSort.field === 'timestamp' ? 'desc' : 'asc';
+    const orderBtn = document.getElementById('playbackSortOrderBtn');
+    if (orderBtn) orderBtn.textContent = playbackSort.order.toUpperCase();
+    playbackPage = 1;
+    logActivity('FILTER_SORT', `Urutkan rekaman berdasarkan ${playbackSort.field} ${playbackSort.order}`);
+    fetchPlaybackList();
+  }
+  window.applyPlaybackSort = applyPlaybackSort;
+
+  function togglePlaybackSortOrder() {
+    playbackSort.order = playbackSort.order === 'desc' ? 'asc' : 'desc';
+    const orderBtn = document.getElementById('playbackSortOrderBtn');
+    if (orderBtn) orderBtn.textContent = playbackSort.order.toUpperCase();
+    playbackPage = 1;
+    logActivity('FILTER_SORT', `Urutkan rekaman berdasarkan ${playbackSort.field} ${playbackSort.order}`);
+    fetchPlaybackList();
+  }
+  window.togglePlaybackSortOrder = togglePlaybackSortOrder;
+
+  async function loadTimelineDay(cam, targetDate, forceFresh = false) {
+    if (!targetDate) return;
+    const [year, month, day] = targetDate.split('-').map(Number);
+    const dayStart = new Date(year, month - 1, day, 0, 0, 0, 0).getTime();
+    const dayEnd = new Date(year, month - 1, day + 1, 0, 0, 0, 0).getTime();
+    try {
+      const params = new URLSearchParams({
+        cams: cam,
+        startMs: String(dayStart),
+        endMs: String(dayEnd),
+        page: '1',
+        limit: '5000',
+        sort: 'timestamp',
+        order: 'asc'
+      });
+      if (forceFresh) params.set('refresh', '1');
+      const response = await fetch(`/api/recordings/query?${params.toString()}`);
+      if (!checkAuthStatus(response)) return;
+      const data = await response.json();
+      if (!data.success || !Array.isArray(data.recordings)) return;
+      recordingsIndex = data.recordings
+        .map(r => ({
+          cam: r.cam,
+          name: r.filename,
+          timestampMs: r.timestampMs,
+          sizeBytes: r.sizeBytes,
+          summary: r.summary || {},
+          hasDetection: r.hasDetection
+        }))
+        .sort((a, b) => a.timestampMs - b.timestampMs);
+      playbackQueue = recordingsIndex.slice();
+      timelineLoadedCam = cam;
+      const camSelect = document.getElementById('camSelect');
+      if (camSelect) camSelect.value = cam;
+      const camLabel = document.getElementById('nvr-timeline-cam');
+      if (camLabel) camLabel.textContent = CAMERA_SHORT[cam] || cam;
+      if (selectedRecording && ((selectedRecording.cam && selectedRecording.cam !== cam) || !selectedRecording.name || !selectedRecording.name.startsWith(targetDate))) {
+        selectedRecording = null;
+        playbackIndex = -1;
+      }
+      await loadDetectionEvents(cam, targetDate, forceFresh);
+      drawNVRTimeline();
+    } catch (err) {
+      console.warn('Gagal memuat timeline hari:', err);
+    }
+  }
+
+  async function playRecordingFromList(file) {
+    if (!file) return;
+    const fileDate = file.filename.slice(0, 10);
+    activeTimelineCam = file.cam;
+    const camSelect = document.getElementById('camSelect');
+    if (camSelect) camSelect.value = file.cam;
+    if (selectedNVRDate !== fileDate || timelineLoadedCam !== file.cam) {
+      selectedNVRDate = fileDate;
+      await loadTimelineDay(file.cam, fileDate);
+    }
+    playFileAtOffset(file.filename, 0, file.cam);
   }
 
   // Helper: Asynchronously fetch and render detection events
@@ -662,20 +1132,17 @@ async function loginAsGuest() {
       const evRes = await fetch(`/api/events/${cam}?date=${targetDate}${freshQuery}`);
       if (!checkAuthStatus(evRes)) return;
       const evData = await evRes.json();
-      const currentCam = document.getElementById('camSelect').value;
-      if (currentCam !== cam || selectedNVRDate !== targetDate) return;
+      if (activeTimelineCam !== cam || selectedNVRDate !== targetDate) return;
 
       if (evData && evData.success) {
         nvrFileSummaries = evData.fileSummaries || {};
 
-        // Fast O(1) timestamp lookup map: filename -> secondsFromMidnight
         const fileTimeMap = new Map();
         recordingsIndex.forEach(f => {
           const d = new Date(f.timestampMs);
           fileTimeMap.set(f.name, d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds());
         });
 
-        // Fast single-pass map with O(1) lookups
         const rawEvents = [];
         const rawList = evData.events || [];
         for (let i = 0; i < rawList.length; i++) {
@@ -691,24 +1158,20 @@ async function loginAsGuest() {
           if (baseSec !== undefined) {
             const eventStartSec = baseSec + (ev.startSec !== undefined ? ev.startSec : (ev.sec || 0));
             const eventEndSec = baseSec + (ev.endSec !== undefined ? ev.endSec : ((ev.sec || 0) + 1));
-            const spanDuration = Math.max(1, eventEndSec - eventStartSec);
             rawEvents.push({
               ...ev,
               startSec: eventStartSec,
               endSec: eventEndSec,
               secondsFromMidnight: eventStartSec,
-              spanDuration: spanDuration
+              spanDuration: Math.max(1, eventEndSec - eventStartSec)
             });
           }
         }
 
         rawEvents.sort((a, b) => a.startSec - b.startSec);
 
-        // Merge contiguous events (gap <= 3s) ONLY when category sets match identically.
-        // This prevents continuous background vehicle detections from swallowing brief person/animal incidents into 20-minute blobs.
         const mergedEventSpans = [];
         let currentEventSpan = null;
-
         for (let i = 0; i < rawEvents.length; i++) {
           const ev = rawEvents[i];
           const evSec = ev.startSec;
@@ -716,20 +1179,9 @@ async function loginAsGuest() {
           const evCats = Array.isArray(ev.categories) && ev.categories.length > 0
             ? ev.categories
             : (ev.classes && Object.keys(ev.classes).length > 0 ? Object.keys(ev.classes) : ['other']);
-
           if (!currentEventSpan) {
-            currentEventSpan = {
-              startSec: evSec,
-              endSec: evEnd,
-              secondsFromMidnight: evSec,
-              categories: [...evCats],
-              classes: { ...(ev.classes || {}) },
-              count: ev.count || 1
-            };
-          } else if (
-            evSec <= currentEventSpan.endSec + 3 &&
-            areCategoriesEqual(currentEventSpan.categories, evCats)
-          ) {
+            currentEventSpan = { startSec: evSec, endSec: evEnd, secondsFromMidnight: evSec, categories: [...evCats], classes: { ...(ev.classes || {}) }, count: ev.count || 1 };
+          } else if (evSec <= currentEventSpan.endSec + 3 && areCategoriesEqual(currentEventSpan.categories, evCats)) {
             currentEventSpan.endSec = Math.max(currentEventSpan.endSec, evEnd);
             currentEventSpan.count += (ev.count || 1);
             for (const [cls, conf] of Object.entries(ev.classes || {})) {
@@ -737,38 +1189,16 @@ async function loginAsGuest() {
             }
           } else {
             mergedEventSpans.push(currentEventSpan);
-            currentEventSpan = {
-              startSec: evSec,
-              endSec: evEnd,
-              secondsFromMidnight: evSec,
-              categories: [...evCats],
-              classes: { ...(ev.classes || {}) },
-              count: ev.count || 1
-            };
+            currentEventSpan = { startSec: evSec, endSec: evEnd, secondsFromMidnight: evSec, categories: [...evCats], classes: { ...(ev.classes || {}) }, count: ev.count || 1 };
           }
         }
-
-        if (currentEventSpan) {
-          mergedEventSpans.push(currentEventSpan);
-        }
-
+        if (currentEventSpan) mergedEventSpans.push(currentEventSpan);
         nvrDetectionEvents = mergedEventSpans;
       } else {
         nvrFileSummaries = {};
         nvrDetectionEvents = [];
       }
-
-      // Update timeline markers
       drawNVRTimeline();
-
-      // Dynamically update or create detection badges for all items in the current file list
-      const fileItems = fileListDiv.querySelectorAll('.file-item');
-      fileItems.forEach(item => {
-        const fname = item.dataset.filename;
-        if (fname) {
-          updateFileItemBadge(item, nvrFileSummaries[fname]);
-        }
-      });
     } catch (err) {
       console.warn('Gagal memuat data event deteksi:', err);
     }
@@ -795,8 +1225,14 @@ async function loginAsGuest() {
     return Math.max(viewportWidth, viewportWidth * (24 / timelineWindowHours));
   }
 
+  let lastTimelineZoomLog = 0;
   function setTimelineWindow(hours) {
     timelineWindowHours = Math.max(0.1, Math.min(24, Number(hours)));
+    const zoomNow = Date.now();
+    if (zoomNow - lastTimelineZoomLog > 800) {
+      lastTimelineZoomLog = zoomNow;
+      logActivity('TIMELINE_ZOOM', `Zoom timeline ${timelineWindowHours} jam`);
+    }
     
     // Update active button state
     document.querySelectorAll('.btn-zoom').forEach(btn => {
@@ -978,6 +1414,7 @@ async function loginAsGuest() {
   }
 
   function jumpToNextEvent() {
+    logActivity('EVENT_NEXT', `Cari event deteksi berikutnya cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
     if (!nvrDetectionEvents || nvrDetectionEvents.length === 0) {
       alert('Tidak ada event deteksi untuk rekaman tanggal ini.');
       return;
@@ -995,6 +1432,7 @@ async function loginAsGuest() {
   window.jumpToNextEvent = jumpToNextEvent;
 
   function jumpToPrevEvent() {
+    logActivity('EVENT_PREV', `Cari event deteksi sebelumnya cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
     if (!nvrDetectionEvents || nvrDetectionEvents.length === 0) {
       alert('Tidak ada event deteksi untuk rekaman tanggal ini.');
       return;
@@ -1054,6 +1492,10 @@ async function loginAsGuest() {
 
   function seekToTimeOfDay(secondsFromMidnight) {
     if (!selectedNVRDate) return;
+    const seekH = Math.floor(secondsFromMidnight / 3600);
+    const seekM = Math.floor((secondsFromMidnight % 3600) / 60);
+    const seekS = Math.floor(secondsFromMidnight % 60);
+    logActivity('TIMELINE_SEEK', `Tanggal ${selectedNVRDate} waktu ${pad2(seekH)}:${pad2(seekM)}:${pad2(seekS)} cam=${activeTimelineCam}`);
     const [year, month, day] = selectedNVRDate.split('-').map(Number);
     const targetMs = new Date(year, month - 1, day, 0, 0, 0).getTime() + (secondsFromMidnight * 1000);
 
@@ -1097,18 +1539,29 @@ async function loginAsGuest() {
     }
   }
 
-  function playFileAtOffset(filename, offsetSec) {
-    const cam = document.getElementById('camSelect').value;
-    
-    if (!selectedRecording || selectedRecording.name !== filename) {
-      selectedRecording = { cam, name: filename, timestampMs: parseRecordingTimestamp(filename) };
-      playbackIndex = playbackQueue.findIndex((item) => item.name === filename);
-      
+  function playFileAtOffset(filename, offsetSec, camOverride = null) {
+    const existingQueueItem = playbackQueue.find(item => item.name === filename && (!camOverride || item.cam === camOverride));
+    const cam = camOverride || (existingQueueItem && existingQueueItem.cam) || activeTimelineCam || document.getElementById('camSelect').value;
+    activeTimelineCam = cam;
+    const camSelect = document.getElementById('camSelect');
+    if (camSelect) camSelect.value = cam;
+    const timelineCamLabel = document.getElementById('nvr-timeline-cam');
+    if (timelineCamLabel) timelineCamLabel.textContent = CAMERA_SHORT[cam] || cam;
+
+    if (!selectedRecording || selectedRecording.name !== filename || selectedRecording.cam !== cam) {
+      selectedRecording = {
+        cam,
+        name: filename,
+        timestampMs: (existingQueueItem && existingQueueItem.timestampMs) || parseRecordingTimestamp(filename)
+      };
+      playbackIndex = playbackQueue.findIndex((item) => item.name === filename && item.cam === cam);
+
       setRecordingsSource(cam, filename);
-      updateSelectedUI(filename);
-      
+      updateSelectedUI(filename, cam);
+
       playingNowSpan.innerText = `Playing: ${cam} - ${filename}`;
       playingNowSpan.style.color = '#9fd9ff';
+      logActivity('PLAYBACK_OPEN', `cam=${cam}, file=${filename}, offset=${Number(offsetSec || 0).toFixed(1)}s`);
 
       isPendingSeek = true;
       pendingSeekTargetMs = selectedRecording.timestampMs + (offsetSec * 1000);
@@ -1192,6 +1645,7 @@ async function loginAsGuest() {
   }
 
   function openJumpModal() {
+    logActivity('JUMP_MODAL_OPEN', `Membuka dialog Jump to Time cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
     const modal = document.getElementById('jump-modal');
     if (modal) {
       modal.style.display = 'flex';
@@ -1206,9 +1660,10 @@ async function loginAsGuest() {
     }
     initCalendar();
     initClock();
-    if (!recordingsIndex || recordingsIndex.length === 0) {
-      fetchRecordings().then(() => {
-        initCalendar();
+    if ((!availableRecordingDates || availableRecordingDates.length === 0) && appliedPlaybackFilters.cams.length > 0) {
+      loadAvailableRecordingDates(appliedPlaybackFilters.cams).then(dates => {
+        availableRecordingDates = dates.map(d => d.date);
+        if (jumpState.availableDates.size === 0) initCalendar();
       });
     }
   }
@@ -1254,19 +1709,10 @@ async function loginAsGuest() {
   });
 
   function initCalendar() {
-    jumpState.availableDates = new Set(
-      recordingsIndex.map((file) => {
-        const date = new Date(file.timestampMs);
-        const yyyy = date.getFullYear();
-        const mm = String(date.getMonth() + 1).padStart(2, '0');
-        const dd = String(date.getDate()).padStart(2, '0');
-        return `${yyyy}-${mm}-${dd}`;
-      })
-    );
-
-    const now = new Date();
-    jumpState.calendarYear = now.getFullYear();
-    jumpState.calendarMonth = now.getMonth();
+    jumpState.availableDates = new Set(availableRecordingDates || []);
+    const base = selectedNVRDate ? new Date(selectedNVRDate + 'T12:00:00') : new Date();
+    jumpState.calendarYear = base.getFullYear();
+    jumpState.calendarMonth = base.getMonth();
     jumpState.selectedDate = null;
     renderCalendar();
   }
@@ -1492,8 +1938,8 @@ async function loginAsGuest() {
 
   let currentSelectedFileEl = null;
 
-  function updateSelectedUI(filename, smoothScroll = false) {
-    const target = Array.from(fileListDiv.querySelectorAll('.file-item')).find(el => el.dataset.filename === filename) || null;
+  function updateSelectedUI(filename, cam = activeTimelineCam, smoothScroll = false) {
+    const target = Array.from(fileListDiv.querySelectorAll('.file-item')).find(el => el.dataset.filename === filename && el.dataset.cam === cam) || null;
     if (currentSelectedFileEl && currentSelectedFileEl !== target) {
       currentSelectedFileEl.classList.remove('selected');
     }
@@ -1525,42 +1971,57 @@ async function loginAsGuest() {
     playbackIndex = playbackQueue.findIndex((item) => item.name === filename);
     
     setRecordingsSource(cam, filename);
-    updateSelectedUI(filename);
+    updateSelectedUI(filename, cam);
+    logActivity('RECORDING_SELECT', `cam=${cam}, file=${filename}`);
 
     playingNowSpan.innerText = `Ready: ${cam} - ${filename}`;
     playingNowSpan.style.color = '#9fd9ff';
   }
 
-  function confirmJumpTime() {
+  async function confirmJumpTime() {
     if (!jumpState.selectedDate || jumpState.hour === null || jumpState.minute === null) return;
     const [year, month, day] = jumpState.selectedDate.split('-').map(Number);
     let hour = jumpState.hour % 12;
     if (jumpState.meridiem === 'PM') hour += 12;
 
     const targetMs = new Date(year, month - 1, day, hour, jumpState.minute, jumpState.second || 0).getTime();
-    const allClosest = findClosestRecording(targetMs);
-    const closest = allClosest && allClosest.name.startsWith(jumpState.selectedDate) ? allClosest : null;
-    if (closest) {
-      const prevDate = selectedNVRDate;
-      selectedNVRDate = jumpState.selectedDate;
-      const offsetSec = Math.max(0, (targetMs - closest.timestampMs) / 1000);
-      
-      closeJumpModal();
-
-      const cam = document.getElementById('camSelect').value;
-
-      if (prevDate !== selectedNVRDate) {
-        nvrFileSummaries = {}; // Bersihkan cache summary tanggal sebelumnya
-        fetchRecordings(true).then(() => {
-          playFileAtOffset(closest.name, offsetSec);
-        });
-      } else {
-        playFileAtOffset(closest.name, offsetSec);
-        loadDetectionEvents(cam, selectedNVRDate); // Pastikan badge & event terbaru termuat pada lompatan jam
+    const dayStart = new Date(year, month - 1, day, 0, 0, 0, 0).getTime();
+    const dayEnd = new Date(year, month - 1, day + 1, 0, 0, 0, 0).getTime();
+    const cams = (appliedPlaybackFilters.cams && appliedPlaybackFilters.cams.length)
+      ? appliedPlaybackFilters.cams
+      : getSelectedPlaybackCamsFromControls();
+    try {
+      const params = new URLSearchParams({
+        cams: cams.join(','), startMs: String(dayStart), endMs: String(dayEnd),
+        page: '1', limit: '5000', sort: 'timestamp', order: 'asc'
+      });
+      const res = await fetch(`/api/recordings/query?${params.toString()}`);
+      if (!checkAuthStatus(res)) return;
+      const data = await res.json();
+      const candidates = (data && Array.isArray(data.recordings)) ? data.recordings : [];
+      let closest = null;
+      let smallestDelta = Number.POSITIVE_INFINITY;
+      for (const rec of candidates) {
+        const delta = Math.abs(rec.timestampMs - targetMs);
+        if (delta < smallestDelta) { smallestDelta = delta; closest = rec; }
       }
-    } else {
+      if (closest) {
+        const offsetSec = Math.max(0, (targetMs - closest.timestampMs) / 1000);
+        selectedNVRDate = jumpState.selectedDate;
+        activeTimelineCam = closest.cam;
+        const camSelect = document.getElementById('camSelect');
+        if (camSelect) camSelect.value = closest.cam;
+        closeJumpModal();
+        await loadTimelineDay(closest.cam, selectedNVRDate, true);
+        playFileAtOffset(closest.filename, offsetSec, closest.cam);
+        logActivity('JUMP_TIME', `date=${selectedNVRDate} time=${pad2(hour)}:${pad2(jumpState.minute)}:${pad2(jumpState.second || 0)} cam=${closest.cam} file=${closest.filename}`);
+      } else {
+        const hint = document.getElementById('jump-hint');
+        if (hint) hint.textContent = 'Tidak ada rekaman untuk waktu tersebut.';
+      }
+    } catch (e) {
       const hint = document.getElementById('jump-hint');
-      if (hint) hint.textContent = 'No recording found for that time.';
+      if (hint) hint.textContent = 'Gagal mencari rekaman untuk waktu tersebut.';
     }
   }
 
@@ -2295,15 +2756,19 @@ async function actionDeleteAccount(username) {
     playback: {
       enter() {
         if (currentUserRole !== 'admin' && currentUserRole !== 'superadmin') return;
-        const camSelect = document.getElementById('camSelect');
-        if (!recordingsIndex.length || lastRecordingsCam !== (camSelect ? camSelect.value : null)) {
-          fetchRecordings();
+        if (!playbackInitialized) {
+          playbackInitialized = true;
+          initPlaybackFilterControls();
+          loadPlaybackLabelOptions();
+          applyPlaybackFilters({ silent: true, keepSidebarOpen: true });
         } else {
+          fetchPlaybackList();
           requestAnimationFrame(() => { drawNVRTimeline(); });
         }
         setViewInterval('events', () => {
-          const cam = camSelect ? camSelect.value : null;
-          if (activeView === 'playback' && cam && selectedNVRDate) loadDetectionEvents(cam, selectedNVRDate);
+          if (activeView === 'playback' && activeTimelineCam && selectedNVRDate) {
+            loadDetectionEvents(activeTimelineCam, selectedNVRDate);
+          }
         }, 15000);
       },
       leave() {
@@ -2336,8 +2801,14 @@ async function actionDeleteAccount(username) {
     'activity-logs': {
       enter() {
         if (currentUserRole !== 'superadmin') return;
-        fetchSuperadminLogs();
-        setViewInterval('activity', () => { if (activeView === 'activity-logs') fetchSuperadminLogs(); }, 15000);
+        fetchSuperadminLogs({ reset: true });
+        setViewInterval('activity', () => {
+          if (activeView !== 'activity-logs' || userLogsLoading) return;
+          const searchEl = document.getElementById('log-search-input');
+          const filterEl = document.getElementById('log-action-filter');
+          if ((searchEl && searchEl.value.trim()) || (filterEl && filterEl.value !== 'all') || cachedUserLogs.length > 300) return;
+          fetchSuperadminLogs();
+        }, 15000);
       },
       leave() { clearViewInterval('activity'); }
     },
@@ -2386,6 +2857,7 @@ async function actionDeleteAccount(username) {
     window.scrollTo(0, 0);
 
     activeView = view;
+    logActivity('VIEW_OPEN', `Membuka tab ${view}`);
     if (options.updateHash !== false) {
       try { history.replaceState(null, '', `#${view}`); } catch (e) { location.hash = view; }
     }
@@ -2472,7 +2944,7 @@ async function actionDeleteAccount(username) {
   }
 
   function updateLogSortHeaders() {
-    const columns = ['timestamp', 'username', 'role', 'action'];
+    const columns = ['timestamp', 'username', 'role', 'action', 'detail'];
     columns.forEach(col => {
       const th = document.getElementById(`th-log-${col}`);
       const icon = document.getElementById(`sort-icon-${col}`);
@@ -2481,43 +2953,25 @@ async function actionDeleteAccount(username) {
       if (currentLogSort.column === col) {
         if (currentLogSort.order === 'asc') {
           th.classList.add('sort-asc');
-          icon.textContent = '▲';
+          icon.textContent = 'ASC';
         } else {
           th.classList.add('sort-desc');
-          icon.textContent = '▼';
+          icon.textContent = 'DESC';
         }
       } else {
-        icon.textContent = '↕';
+        icon.textContent = '';
       }
     });
   }
 
-  function renderUserLogsTable() {
-    const tbody = document.getElementById('log-table-body');
-    if (!tbody) return;
-
-    if (!Array.isArray(cachedUserLogs) || cachedUserLogs.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:#aaa;">Belum ada log aktivitas.</td></tr>';
-      return;
-    }
-
-    const { column, order } = currentLogSort;
-    const factor = order === 'asc' ? 1 : -1;
-
-    const sortedLogs = [...cachedUserLogs].sort((a, b) => {
-      if (column === 'timestamp') {
-        const tA = parseLogTimestampMs(a.timestamp);
-        const tB = parseLogTimestampMs(b.timestamp);
-        return (tA - tB) * factor;
-      }
-      const valA = String(a[column] || '').toLowerCase();
-      const valB = String(b[column] || '').toLowerCase();
-      return valA.localeCompare(valB) * factor;
-    });
-
+  function getActivityBadgeClass(action) {
+    const actionKey = String(action || '').split(':')[0].trim().toUpperCase();
     const actionBadgeMap = {
       'LOGIN': 'badge-login',
+      'GUEST_LOGIN': 'badge-login',
       'LOGOUT': 'badge-logout',
+      'LOGIN_FAILED': 'badge-alarm',
+      'LOGIN_RATE_LIMITED': 'badge-alarm',
       'ALARM': 'badge-alarm',
       'SIRINE': 'badge-sirine',
       'AUDIO_PLAY': 'badge-play',
@@ -2528,46 +2982,149 @@ async function actionDeleteAccount(username) {
       'AUDIO_DELETE': 'badge-delete',
       'AUDIO_CHANNEL': 'badge-config',
       'AUDIO_CONFIG_UPDATE': 'badge-config',
+      'AUDIO_DOWNLOAD': 'badge-upload',
       'CREATE_ACCOUNT': 'badge-config',
       'MODIFY_ACCOUNT': 'badge-config',
-      'DELETE_ACCOUNT': 'badge-delete'
+      'DELETE_ACCOUNT': 'badge-delete',
+      'ACCESS_DENIED': 'badge-alarm',
+      'EXPORT_LOG': 'badge-system',
+      'RECORDING_DOWNLOAD': 'badge-system',
+      'INDEX_REFRESH': 'badge-system',
+      'THEME_CHANGE': 'badge-view',
+      'FULLSCREEN_TOGGLE': 'badge-view'
     };
+    if (actionBadgeMap[actionKey]) return actionBadgeMap[actionKey];
+    if (actionKey === 'VIEW_OPEN') return 'badge-view';
+    if (/^(PLAYBACK|TIMELINE|RECORDING|EVENT|FILTER|JUMP)/.test(actionKey)) return 'badge-playback';
+    if (/^(SYSTEM|LOG)/.test(actionKey)) return 'badge-system';
+    if (/^(AUTH|SESSION)/.test(actionKey)) return 'badge-auth';
+    return 'badge-other';
+  }
+
+  function renderUserLogsTable() {
+    const tbody = document.getElementById('log-table-body');
+    if (!tbody) return;
+
+    if (!Array.isArray(cachedUserLogs) || cachedUserLogs.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--ink-2); padding:14px;">Belum ada log aktivitas yang cocok.</td></tr>';
+      return;
+    }
+
+    const { column, order } = currentLogSort;
+    const factor = order === 'asc' ? 1 : -1;
+
+    const sortedLogs = [...cachedUserLogs].sort((a, b) => {
+      if (column === 'timestamp') {
+        const tA = Number(a.epochMs) || parseLogTimestampMs(a.timestamp);
+        const tB = Number(b.epochMs) || parseLogTimestampMs(b.timestamp);
+        return (tA - tB) * factor;
+      }
+      const valA = String(a[column] || '').toLowerCase();
+      const valB = String(b[column] || '').toLowerCase();
+      return valA.localeCompare(valB) * factor;
+    });
 
     const rowsHtml = sortedLogs.map(log => {
-      const actionKey = (log.action || '').split(':')[0].trim();
-      const badgeClass = actionBadgeMap[actionKey] || 'badge-other';
+      const badgeClass = getActivityBadgeClass(log.action);
+      const metaParts = [];
+      if (log.ip) metaParts.push('IP: ' + log.ip);
+      if (log.path) metaParts.push((log.method ? log.method + ' ' : '') + log.path);
+      const metaHtml = metaParts.length ? `<div class="log-meta"${log.userAgent ? ` title="${escapeHtml(log.userAgent)}"` : ''}>${escapeHtml(metaParts.join(' | '))}</div>` : '';
       return `
         <tr>
-          <td data-label="Timestamp" style="color:var(--ink-2)">${escapeHtml(log.timestamp || '-')}</td>
+          <td data-label="Timestamp" style="color:var(--ink-2)" title="${escapeHtml(log.timestampIso || log.timestamp || '')}">${escapeHtml(log.timestamp || '-')}</td>
           <td data-label="Username" style="font-weight:600; color:var(--ink-1)">${escapeHtml(log.username || '-')}</td>
           <td data-label="Role"><span style="color:var(--accent-1-dark)">${escapeHtml(log.role || '-')}</span></td>
           <td data-label="Action"><span class="${badgeClass}">${escapeHtml(log.action || '-')}</span></td>
+          <td data-label="Detail"><div class="log-detail-text">${escapeHtml(log.detail || '-')}</div>${metaHtml}</td>
         </tr>
       `;
     }).join('');
     tbody.innerHTML = rowsHtml;
   }
 
-  async function fetchSuperadminLogs() {
+  function debounceActivityLogSearch() {
+    clearTimeout(activitySearchTimer);
+    activitySearchTimer = setTimeout(() => {
+      fetchSuperadminLogs({ reset: true });
+    }, 350);
+  }
+  window.debounceActivityLogSearch = debounceActivityLogSearch;
+
+  function loadMoreActivityLogs() {
+    fetchSuperadminLogs({ append: true });
+  }
+  window.loadMoreActivityLogs = loadMoreActivityLogs;
+
+  async function fetchSuperadminLogs(options = {}) {
+    if (currentUserRole !== 'superadmin') return;
+    if (userLogsLoading) return;
+    userLogsLoading = true;
+    const tbody = document.getElementById('log-table-body');
+    const countEl = document.getElementById('activity-log-count');
+    const loadMoreBtn = document.getElementById('log-load-more-btn');
+    const searchEl = document.getElementById('log-search-input');
+    const filterEl = document.getElementById('log-action-filter');
+    const q = options.q !== undefined ? String(options.q || '') : (searchEl ? searchEl.value.trim() : '');
+    const actionGroup = options.action !== undefined ? options.action : (filterEl ? filterEl.value : 'all');
+    const mode = options.reset ? 'reset' : (options.append ? 'append' : 'refresh');
+    const limit = 300;
+    const offset = mode === 'append' ? cachedUserLogs.length : 0;
+    if (mode === 'append' && !userLogsHasMore) { userLogsLoading = false; return; }
+    if (countEl && mode !== 'append') countEl.textContent = 'Memuat riwayat aktivitas...';
+    if (loadMoreBtn) {
+      loadMoreBtn.disabled = true;
+      if (mode === 'append') loadMoreBtn.textContent = 'Memuat...';
+    }
     try {
-        const res = await fetch('/api/logs');
-        if (!checkAuthStatus(res)) return;
-        const data = await res.json();
-        const tbody = document.getElementById('log-table-body');
-        if (!tbody) return;
-        
-        if (data.success && Array.isArray(data.logs)) {
-            cachedUserLogs = data.logs;
-            updateLogSortHeaders();
-            renderUserLogsTable();
-        } else {
-            tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:red;">Gagal memuat log data.</td></tr>';
+      const params = new URLSearchParams({ limit: String(limit), offset: String(offset), q, action: actionGroup });
+      const res = await fetch(`/api/logs?${params.toString()}`);
+      if (!checkAuthStatus(res)) return;
+      const data = await res.json();
+      if (!data.success || !Array.isArray(data.logs)) {
+        if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:red;">Gagal memuat log data.</td></tr>';
+        return;
+      }
+      const incoming = data.logs;
+      if (mode === 'reset' || (mode === 'refresh' && (q || actionGroup !== 'all'))) {
+        cachedUserLogs = incoming;
+      } else if (mode === 'append') {
+        const existingIds = new Set(cachedUserLogs.map(l => l.id));
+        for (const log of incoming) {
+          if (!existingIds.has(log.id)) {
+            cachedUserLogs.push(log);
+            existingIds.add(log.id);
+          }
         }
+      } else {
+        const byId = new Map(cachedUserLogs.map(l => [l.id, l]));
+        for (const log of incoming) byId.set(log.id, log);
+        cachedUserLogs = Array.from(byId.values());
+      }
+      userLogsTotal = Number(data.total) || cachedUserLogs.length;
+      userLogsHasMore = cachedUserLogs.length < userLogsTotal;
+      if (countEl) {
+        const filterNote = (q || actionGroup !== 'all') ? ' (terfilter)' : '';
+        countEl.textContent = `Menampilkan ${cachedUserLogs.length.toLocaleString('id-ID')} dari ${userLogsTotal.toLocaleString('id-ID')} aktivitas${filterNote}. Seluruh riwayat disimpan permanen.`;
+      }
+      if (loadMoreBtn) {
+        loadMoreBtn.style.display = userLogsHasMore ? 'inline-flex' : 'none';
+        loadMoreBtn.textContent = 'Muat lebih banyak riwayat';
+        loadMoreBtn.disabled = false;
+      }
+      updateLogSortHeaders();
+      renderUserLogsTable();
     } catch (err) {
-        const tbody = document.getElementById('log-table-body');
-        if (tbody) tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:red;">Koneksi error.</td></tr>';
+      if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:red;">Koneksi error.</td></tr>';
+    } finally {
+      userLogsLoading = false;
+      if (loadMoreBtn) {
+        loadMoreBtn.disabled = false;
+        if (loadMoreBtn.textContent === 'Memuat...') loadMoreBtn.textContent = 'Muat lebih banyak riwayat';
+      }
     }
   }
+  window.fetchSuperadminLogs = fetchSuperadminLogs;
 
   async function createNewAccount() {
     const userEl = document.getElementById('new-username');
@@ -2897,23 +3454,30 @@ async function actionDeleteAccount(username) {
     }
   };
 
+  let lastPlaybackLogTime = 0;
   historyPlayer.addEventListener('play', () => {
-    pauseLiveStreamsForPlayback();
     historyPlayer.playbackRate = currentPlaybackSpeed;
     if (selectedRecording && (!historyPlayer.src || historyPlayer.src === '' || historyPlayer.src.endsWith('/'))) {
       setRecordingsSource(selectedRecording.cam, selectedRecording.name);
       historyPlayer.play().catch(() => {});
     }
     continuousPlayback = true;
-    if (selectedRecording) { playingNowSpan.innerText = `Playing: ${selectedRecording.cam} - ${selectedRecording.name} (Live feeds paused to boost bandwidth)`; playingNowSpan.style.color = '#3498db'; }
+    const now = Date.now();
+    if (selectedRecording && now - lastPlaybackLogTime > 1500) {
+      lastPlaybackLogTime = now;
+      logActivity('PLAYBACK_RESUME', `cam=${selectedRecording.cam}, file=${selectedRecording.name}, at=${Number(historyPlayer.currentTime || 0).toFixed(1)}s`);
+    }
+    if (selectedRecording) { playingNowSpan.innerText = `Playing: ${selectedRecording.cam} - ${selectedRecording.name}`; playingNowSpan.style.color = '#3498db'; }
     preloadNextMinute();
   });
   historyPlayer.addEventListener('pause', () => {
     if (!historyPlayer.ended) {
       continuousPlayback = false;
+      if (selectedRecording) logActivity('PLAYBACK_PAUSE', `cam=${selectedRecording.cam}, file=${selectedRecording.name}, at=${Number(historyPlayer.currentTime || 0).toFixed(1)}s`);
     }
   });
   historyPlayer.addEventListener('ended', () => {
+    if (selectedRecording) logActivity('PLAYBACK_ENDED', `cam=${selectedRecording.cam}, file=${selectedRecording.name}`);
     if (continuousPlayback) {
       playNextInQueue();
     }
@@ -3018,6 +3582,7 @@ async function actionDeleteAccount(username) {
   }
 
   let logsIntervalId = null;
+  let lastLoggedSystemLogQuery = '';
 
   async function fetchSystemLogs() {
       const sourceSelect = document.getElementById('logSourceSelect');
@@ -3039,6 +3604,10 @@ async function actionDeleteAccount(username) {
       const untilEl = document.getElementById('logUntilDate');
       if (sinceEl && sinceEl.value) url += `&since=${sinceEl.value}`;
       if (untilEl && untilEl.value) url += `&until=${untilEl.value}`;
+      if (url !== lastLoggedSystemLogQuery) {
+          lastLoggedSystemLogQuery = url;
+          logActivity('SYSTEM_LOG_FILTER', `source=${source}, limit=${limit}, since=${sinceEl ? sinceEl.value : ''}, until=${untilEl ? untilEl.value : ''}`);
+      }
 
       try {
           const res = await fetch(url);
@@ -3060,6 +3629,7 @@ async function actionDeleteAccount(username) {
   }
 
   function downloadCurrentLog() {
+      logActivity('EXPORT_LOG_CLICK', 'Menekan tombol Export Log');
       const sourceSelect = document.getElementById('logSourceSelect');
       const limitSelect = document.getElementById('logLimitSelect');
       if (!sourceSelect || !limitSelect) return;
@@ -3080,6 +3650,9 @@ async function actionDeleteAccount(username) {
       if (checkbox && forceState !== undefined) {
           checkbox.checked = forceState;
       }
+      if (forceState === undefined) {
+          logActivity('SYSTEM_LOG_AUTO_REFRESH', shouldEnable ? 'Auto-refresh log diaktifkan (5s)' : 'Auto-refresh log dinonaktifkan');
+      }
 
       if (logsIntervalId) {
           clearInterval(logsIntervalId);
@@ -3094,9 +3667,10 @@ async function actionDeleteAccount(username) {
       }
   }
 
-  async function fetchStorageCleanupLogs() {
+  async function fetchStorageCleanupLogs(manual = false) {
       const el = document.getElementById('storage-cleanup-log-container');
       if (!el) return;
+      if (manual) logActivity('STORAGE_CLEANUP_REFRESH', 'Refresh log auto-cleanup storage');
       try {
           const res = await fetch('/api/cleanup-log');
           if (!checkAuthStatus(res)) return;
@@ -3224,6 +3798,7 @@ async function actionDeleteAccount(username) {
   }
 
   async function executeLogout() {
+      logActivity('LOGOUT_CLICK', 'Menekan tombol logout');
       const res = await fetch('/api/logout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' }
