@@ -1,7 +1,10 @@
 import argparse
+import atexit
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import re
@@ -10,7 +13,50 @@ import time
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
+
+_active_encode_proc = None
+_active_decode_proc = None
+
+
+def stop_decode_proc(proc):
+    global _active_decode_proc
+    if not proc:
+        return
+    if _active_decode_proc is proc:
+        _active_decode_proc = None
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def cleanup_children():
+    global _active_encode_proc, _active_decode_proc
+    encode = _active_encode_proc
+    decode = _active_decode_proc
+    _active_encode_proc = None
+    _active_decode_proc = None
+    if encode:
+        stop_ffmpeg_gracefully(encode, timeout=2.0)
+    if decode:
+        stop_decode_proc(decode)
+
+
+atexit.register(cleanup_children)
+
+
+def _handle_shutdown_signal(signum, frame):
+    cleanup_children()
+    raise SystemExit(0)
+
+
+def redact_rtsp_url(url):
+    return re.sub(r'(rtsps?://)[^/@]+@', r'\1***@', str(url))
 
 
 def parse_args():
@@ -211,6 +257,56 @@ class DetectionEventTracker:
             print(f"[{self.cam}] Error writing event sidecar {json_path}: {err}", flush=True)
 
 
+CLEANUP_LOG_MAX_BYTES = 5 * 1024 * 1024
+STORAGE_LOCK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'storage.lock')
+
+
+def append_cleanup_log(text):
+    if not text:
+        return
+    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cleanup.log')
+    try:
+        if os.path.exists(log_path) and os.path.getsize(log_path) > CLEANUP_LOG_MAX_BYTES:
+            os.replace(log_path, log_path + '.1')
+    except Exception:
+        pass
+    try:
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(text)
+    except Exception as e:
+        print(f"Error writing to cleanup.log: {e}", flush=True)
+
+
+@contextlib.contextmanager
+def storage_lock():
+    # Serialize cleanup/rotation across the four camera processes.
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lock_file = open(STORAGE_LOCK_PATH, 'w')
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
+def get_effective_thresholds(record_dir, min_free_bytes, target_free_bytes):
+    try:
+        total, used, free = shutil.disk_usage(record_dir)
+    except Exception:
+        return min_free_bytes, target_free_bytes
+    # Keep at least 3% free before cleanup and 5% free as the target for large drives.
+    effective_min = max(min_free_bytes, int(total * 0.03))
+    effective_target = max(target_free_bytes, int(total * 0.05))
+    return effective_min, effective_target
+
+
 def cleanup_old_recordings(record_dir, min_free_bytes, target_free_bytes):
     try:
         total, used, free = shutil.disk_usage(record_dir)
@@ -220,13 +316,10 @@ def cleanup_old_recordings(record_dir, min_free_bytes, target_free_bytes):
     if free >= min_free_bytes:
         return
 
+    log_buffer = []
     msg = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Storage Alert: Free space on '{record_dir}' ({free / (1024**3):.2f} GB) is below lower limit ({min_free_bytes / (1024**3):.1f} GB). Cleaning up to reach target upper limit ({target_free_bytes / (1024**3):.1f} GB)...\n"
-    print(msg.strip())
-    try:
-        with open('cleanup.log', 'a') as f:
-            f.write(msg)
-    except Exception as e:
-        print(f"Error writing to cleanup.log: {e}")
+    print(msg.strip(), flush=True)
+    log_buffer.append(msg)
 
     mp4_files = []
     for root, dirs, files in os.walk(record_dir):
@@ -245,6 +338,9 @@ def cleanup_old_recordings(record_dir, min_free_bytes, target_free_bytes):
             total, used, free = shutil.disk_usage(record_dir)
             if free >= target_free_bytes:
                 break
+            # Never delete a segment that is still being written.
+            if time.time() - os.path.getmtime(file_path) < 120:
+                continue
             file_size = os.path.getsize(file_path)
             os.remove(file_path)
             # Also clean up matching .json sidecar if present
@@ -257,20 +353,15 @@ def cleanup_old_recordings(record_dir, min_free_bytes, target_free_bytes):
             deleted_count += 1
             freed_bytes += file_size
             del_msg = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Deleted old recording: {file_name} ({file_size / (1024**2):.1f} MB freed)\n"
-            print(del_msg.strip())
-            with open('cleanup.log', 'a') as f:
-                f.write(del_msg)
+            log_buffer.append(del_msg)
         except Exception as e:
-            print(f"Error deleting file {file_path}: {e}")
+            print(f"Error deleting file {file_path}: {e}", flush=True)
 
     if deleted_count > 0:
         done_msg = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Cleanup complete. Freed {freed_bytes / (1024**3):.2f} GB by deleting {deleted_count} file(s). Current free space: {shutil.disk_usage(record_dir).free / (1024**3):.2f} GB.\n"
-        print(done_msg.strip())
-        try:
-            with open('cleanup.log', 'a') as f:
-                f.write(done_msg)
-        except Exception:
-            pass
+        print(done_msg.strip(), flush=True)
+        log_buffer.append(done_msg)
+    append_cleanup_log("".join(log_buffer))
 
 
 def get_available_candidates(script_dir):
@@ -331,8 +422,26 @@ def get_oldest_recording_file(directory):
 
 
 def check_and_rotate_storage(current_record_dir, min_free_bytes, target_free_bytes):
+    with storage_lock():
+        return _check_and_rotate_storage_locked(current_record_dir, min_free_bytes, target_free_bytes)
+
+
+def _check_and_rotate_storage_locked(current_record_dir, min_free_bytes, target_free_bytes):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     state_file = os.path.join(script_dir, 'active_storage.txt')
+    min_free_bytes, target_free_bytes = get_effective_thresholds(current_record_dir, min_free_bytes, target_free_bytes)
+
+    # The shared OS filesystem (/home/sispala/archive) must stay healthy even when
+    # the active recording directory is on the external disk.
+    shared_archive = '/home/sispala/archive'
+    if os.path.isdir(shared_archive) and os.path.abspath(shared_archive) != os.path.abspath(current_record_dir):
+        try:
+            _, _, root_free = shutil.disk_usage(shared_archive)
+            root_min, root_target = get_effective_thresholds(shared_archive, min_free_bytes, target_free_bytes)
+            if root_free < root_min:
+                cleanup_old_recordings(shared_archive, root_min, root_target)
+        except Exception as e:
+            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Error checking shared archive space: {e}", flush=True)
     
     # 1. Read state file to see if another process already switched the active directory
     active_path = None
@@ -365,7 +474,8 @@ def check_and_rotate_storage(current_record_dir, min_free_bytes, target_free_byt
     candidates_with_space = []
     for c in candidates:
         try:
-            if shutil.disk_usage(c).free >= min_free_bytes:
+            c_min, _ = get_effective_thresholds(c, min_free_bytes, target_free_bytes)
+            if shutil.disk_usage(c).free >= c_min:
                 candidates_with_space.append(c)
         except Exception:
             continue
@@ -373,14 +483,10 @@ def check_and_rotate_storage(current_record_dir, min_free_bytes, target_free_byt
     if candidates_with_space:
         other_candidates_with_space = [c for c in candidates_with_space if os.path.abspath(c) != os.path.abspath(current_record_dir)]
         if other_candidates_with_space:
-            best_candidate = other_candidates_with_space[0]
+            best_candidate = max(other_candidates_with_space, key=lambda c: shutil.disk_usage(c).free)
             msg = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Active disk ({current_record_dir}) is full. Rotating writing path to ({best_candidate}) which has available space...\n"
-            print(msg.strip())
-            try:
-                with open('cleanup.log', 'a') as f:
-                    f.write(msg)
-            except Exception:
-                pass
+            print(msg.strip(), flush=True)
+            append_cleanup_log(msg)
             try:
                 with open(state_file, 'w') as f:
                     f.write(best_candidate)
@@ -404,18 +510,14 @@ def check_and_rotate_storage(current_record_dir, min_free_bytes, target_free_byt
         
     if os.path.abspath(best_candidate) == os.path.abspath(current_record_dir):
         # Current directory contains the globally oldest files. Stay here and run local cleanup.
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Active disk is full, but it holds the oldest recordings. Running local cleanup on current disk...")
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Active disk is full, but it holds the oldest recordings. Running local cleanup on current disk...", flush=True)
         cleanup_old_recordings(current_record_dir, min_free_bytes, target_free_bytes)
         return
     else:
         # Another directory contains the globally oldest files. Rotate to it so it can trigger its cleanup!
         msg = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Active disk ({current_record_dir}) is full. Rotating writing path to ({best_candidate}) which contains the oldest global footage...\n"
-        print(msg.strip())
-        try:
-            with open('cleanup.log', 'a') as f:
-                f.write(msg)
-        except Exception:
-            pass
+        print(msg.strip(), flush=True)
+        append_cleanup_log(msg)
         try:
             with open(state_file, 'w') as f:
                 f.write(best_candidate)
@@ -551,12 +653,18 @@ def start_ffmpeg(
         record_pattern
     ]
 
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    global _active_encode_proc
+    _active_encode_proc = proc
+    return proc
 
 
 def stop_ffmpeg_gracefully(proc, timeout=2.0):
+    global _active_encode_proc
     if not proc:
         return
+    if _active_encode_proc is proc:
+        _active_encode_proc = None
     try:
         if proc.stdin:
             try:
@@ -568,6 +676,7 @@ def stop_ffmpeg_gracefully(proc, timeout=2.0):
     except Exception:
         try:
             proc.kill()
+            proc.wait(timeout=1.0)
         except Exception:
             pass
 
@@ -592,37 +701,50 @@ def start_ffmpeg_decode(source, width, height, fps, decode_device, rtsp_transpor
         '-'
     ]
 
-    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    global _active_decode_proc
+    _active_decode_proc = proc
+    return proc
 
 
 def main():
     args = parse_args()
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
 
     if not (args.source.startswith('rtsp://') or args.source.startswith('rtsps://')):
         raise SystemExit('RTSP source must start with rtsp:// or rtsps://')
-
-
-
-    model = YOLO(args.model, task='detect')
-    labels = model.names
 
     streams_dir = os.path.join(args.out_dir, args.cam)
     record_dir = os.path.join(args.record_dir, args.cam)
     ensure_dir(streams_dir)
     ensure_dir(record_dir)
+
+    # Clear stale HLS files from a previous run so an offline camera cannot serve old footage.
+    for stale_name in os.listdir(streams_dir):
+        if stale_name == 'index.m3u8' or (stale_name.startswith('seg') and stale_name.endswith('.ts')):
+            try:
+                os.remove(os.path.join(streams_dir, stale_name))
+            except Exception:
+                pass
+
     tracker = DetectionEventTracker(args.cam, lambda: record_dir)
 
     out_size = parse_size(args.resolution)
     inf_size = parse_size(args.inference_size)
 
-    min_free_gb = int(os.environ.get('MIN_FREE_GB', 5))
-    target_free_gb = int(os.environ.get('TARGET_FREE_GB', min_free_gb + 5))
+    min_free_gb = int(os.environ.get('MIN_FREE_GB', 10))
+    target_free_gb = int(os.environ.get('TARGET_FREE_GB', min_free_gb + 10))
     min_free_bytes = min_free_gb * 1024 * 1024 * 1024
     target_free_bytes = target_free_gb * 1024 * 1024 * 1024
 
     # Ensure our startup directory matches the active storage state before we capture
     check_and_rotate_storage(args.record_dir, min_free_bytes, target_free_bytes)
 
+    # Wait for the camera before loading the YOLO model so offline cameras do not hold GPU/RAM.
+    failures = 0
+    last_warn_time = 0.0
+    safe_source = redact_rtsp_url(args.source)
     while True:
         cap = cv2.VideoCapture(args.source)
         if cap.isOpened():
@@ -643,9 +765,20 @@ def main():
                 if width > 0 and height > 0:
                     break
 
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Warning: Could not open RTSP stream {args.source} or retrieve frame dimensions. Camera might be offline. Retrying in 10 seconds...")
         cap.release()
-        time.sleep(10)
+        failures += 1
+        wait_seconds = min(10 * (1.5 ** min(failures - 1, 5)), 60)
+        now = time.time()
+        if failures <= 2 or now - last_warn_time >= 300:
+            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Warning: Could not open RTSP stream {safe_source}. Camera offline; next retry in {wait_seconds:.0f}s.", flush=True)
+            last_warn_time = now
+        time.sleep(wait_seconds)
+
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Stream {safe_source} opened. Loading YOLO model...", flush=True)
+    # Import ultralytics lazily so offline cameras do not hold the PyTorch/CUDA runtime in RAM.
+    from ultralytics import YOLO
+    model = YOLO(args.model, task='detect')
+    labels = model.names
 
 
     decode_proc = None
@@ -683,7 +816,7 @@ def main():
             frame_bytes = int(width * height * 1.5)
             data = decode_proc.stdout.read(frame_bytes)
             if len(data) != frame_bytes:
-                decode_proc.kill()
+                stop_decode_proc(decode_proc)
                 # Gracefully close the encode FFmpeg so it writes the MP4 moov atom before exiting
                 if ffmpeg:
                     stop_ffmpeg_gracefully(ffmpeg, timeout=2.0)

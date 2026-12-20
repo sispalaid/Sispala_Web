@@ -23,10 +23,10 @@ def main():
                 f"    source: {url}"
             ]
             
-            # 1. Configurable RTSP Protocol (TCP/UDP/Multicast/Automatic)
+            # 1. Configurable RTSP Transport (TCP/UDP/Multicast/Automatic)
             protocol = env_vars.get(f'CAM{i}_PROXY_SOURCE_PROTOCOL')
             if protocol and protocol.lower() != 'automatic':
-                cam_lines.append(f"    sourceProtocol: {protocol.lower()}")
+                cam_lines.append(f"    rtspTransport: {protocol.lower()}")
                 
             # 2. Configurable On Demand Streaming (yes/no)
             on_demand = env_vars.get(f'CAM{i}_PROXY_ON_DEMAND')
@@ -38,6 +38,7 @@ def main():
             paths.append("\n".join(cam_lines))
     
     config = f"""# MediaMTX configuration (generated dynamically)
+logLevel: warn
 rtspAddress: :8554
 
 paths:
@@ -45,6 +46,10 @@ paths:
 """
     with open('mediamtx.yml', 'w') as f:
         f.write(config)
+    try:
+        os.chmod('mediamtx.yml', 0o600)
+    except Exception:
+        pass
     print("Generated mediamtx.yml successfully!")
 
 if __name__ == '__main__':

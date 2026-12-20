@@ -31,6 +31,15 @@ if [ "${CAM2_AUDIO:-off}" = "on" ]; then
 	AUDIO_FLAG="--audio"
 fi
 
+CHILD_PID=""
+cleanup() {
+	if [ -n "$CHILD_PID" ]; then
+		kill "$CHILD_PID" 2>/dev/null || true
+		wait "$CHILD_PID" 2>/dev/null || true
+	fi
+}
+trap cleanup TERM INT EXIT
+
 while true; do
 	RECORD_DIR=$("$SCRIPT_DIR/storage_select.sh")
 	python "$SCRIPT_DIR/yolo_rtsp_hls.py" \
@@ -54,6 +63,9 @@ while true; do
 		--rtsp-transport "$RTSP_TRANSPORT" \
 		--bitrate "$BITRATE" \
 		--timeout "$TIMEOUT" \
-		$AUDIO_FLAG
+		$AUDIO_FLAG &
+	CHILD_PID=$!
+	wait "$CHILD_PID" || true
+	CHILD_PID=""
 	sleep 2
 done
