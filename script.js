@@ -97,6 +97,7 @@ const streams = [
     }
     const jumpModal = document.getElementById('jump-modal');
     if (jumpModal) jumpModal.style.display = 'none';
+    document.body.style.overflow = '';
 
     // Show login overlay
     const mainContent = document.getElementById('main-content');
@@ -1192,7 +1193,17 @@ async function loginAsGuest() {
 
   function openJumpModal() {
     const modal = document.getElementById('jump-modal');
-    if (modal) modal.style.display = 'flex';
+    if (modal) {
+      modal.style.display = 'flex';
+      modal.scrollTop = 0;
+      document.body.style.overflow = 'hidden';
+      if (!modal.dataset.backdropBound) {
+        modal.dataset.backdropBound = '1';
+        modal.addEventListener('click', (e) => {
+          if (e.target === modal) closeJumpModal();
+        });
+      }
+    }
     initCalendar();
     initClock();
     if (!recordingsIndex || recordingsIndex.length === 0) {
@@ -1231,7 +1242,16 @@ async function loginAsGuest() {
   function closeJumpModal() {
     const modal = document.getElementById('jump-modal');
     if (modal) modal.style.display = 'none';
+    document.body.style.overflow = '';
   }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const modal = document.getElementById('jump-modal');
+    if (modal && modal.style.display !== 'none' && modal.style.display !== '') {
+      closeJumpModal();
+    }
+  });
 
   function initCalendar() {
     jumpState.availableDates = new Set(
@@ -1480,7 +1500,13 @@ async function loginAsGuest() {
     if (target) {
       target.classList.add('selected');
       currentSelectedFileEl = target;
-      target.scrollIntoView({ behavior: smoothScroll ? 'smooth' : 'auto', block: 'nearest' });
+      const listRect = fileListDiv.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      if (targetRect.top < listRect.top) {
+        fileListDiv.scrollTop -= (listRect.top - targetRect.top);
+      } else if (targetRect.bottom > listRect.bottom) {
+        fileListDiv.scrollTop += (targetRect.bottom - listRect.bottom);
+      }
     }
   }
 
@@ -1704,10 +1730,12 @@ async function updateUsernameSuggestions() {
             tr.style.borderBottom = '1px solid var(--stroke-1)';
 
             const tdName = document.createElement('td');
+            tdName.dataset.label = 'Username';
             tdName.style.cssText = 'padding: 6px 8px; font-weight: bold;';
             tdName.textContent = user.username;
 
             const tdRole = document.createElement('td');
+            tdRole.dataset.label = 'Role';
             tdRole.style.cssText = 'padding: 6px 8px;';
             const roleSpan = document.createElement('span');
             roleSpan.style.cssText = 'padding: 2px 5px; background: var(--stroke-2); border-radius: 4px; font-size: 10px;';
@@ -1715,6 +1743,8 @@ async function updateUsernameSuggestions() {
             tdRole.appendChild(roleSpan);
 
             const tdActions = document.createElement('td');
+            tdActions.dataset.label = 'Actions';
+            tdActions.className = 'table-actions-cell';
             tdActions.style.cssText = 'padding: 6px 8px; text-align: center; display: flex; gap: 4px; justify-content: center;';
 
             const editBtn = document.createElement('button');
@@ -1890,6 +1920,7 @@ async function actionDeleteAccount(username) {
           tr.style.borderBottom = '1px solid var(--stroke-1)';
 
           const tdName = document.createElement('td');
+          tdName.dataset.label = 'Filename';
           tdName.style.cssText = 'padding: 8px 6px; font-weight: bold; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
           tdName.textContent = file.filename;
           if (file.isDefault) {
@@ -1900,10 +1931,12 @@ async function actionDeleteAccount(username) {
           }
 
           const tdSize = document.createElement('td');
+          tdSize.dataset.label = 'Size';
           tdSize.style.cssText = 'padding: 8px 6px; color: var(--ink-2);';
           tdSize.textContent = formatBytes(file.size);
 
           const tdChannel = document.createElement('td');
+          tdChannel.dataset.label = 'Channel';
           tdChannel.style.cssText = 'padding: 8px 6px;';
           const selectChannel = document.createElement('select');
           selectChannel.id = `channel-${index}`;
@@ -1919,6 +1952,8 @@ async function actionDeleteAccount(username) {
           tdChannel.appendChild(selectChannel);
 
           const tdActions = document.createElement('td');
+          tdActions.dataset.label = 'Speaker Actions';
+          tdActions.className = 'table-actions-cell';
           tdActions.style.cssText = 'padding: 8px 6px; text-align: center; display: flex; gap: 4px; justify-content: center;';
           const addAction = (label, style, handler) => {
             const btn = document.createElement('button');
@@ -1935,6 +1970,7 @@ async function actionDeleteAccount(username) {
           addAction('Stop', 'padding: 3px 6px; background: var(--accent-3); color: #fff; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => stopAudioOnSpeakers());
 
           const tdDelete = document.createElement('td');
+          tdDelete.dataset.label = 'Delete';
           tdDelete.style.cssText = 'padding: 8px 6px; text-align: center;';
           const deleteBtn = document.createElement('button');
           deleteBtn.type = 'button';
@@ -2273,8 +2309,7 @@ async function actionDeleteAccount(username) {
       leave() {
         clearViewInterval('events');
         stopPlaybackForViewLeave();
-        const jumpModal = document.getElementById('jump-modal');
-        if (jumpModal) jumpModal.style.display = 'none';
+        try { closeJumpModal(); } catch (e) {}
       }
     },
     storage: {
@@ -2328,11 +2363,27 @@ async function actionDeleteAccount(username) {
     document.querySelectorAll('.view[data-view]').forEach(section => {
       section.hidden = section.dataset.view !== view;
     });
+    let activeLink = null;
     document.querySelectorAll('.nav-item[data-view]').forEach(link => {
-      if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
-      else link.removeAttribute('aria-current');
+      if (link.dataset.view === view) {
+        link.setAttribute('aria-current', 'page');
+        activeLink = link;
+      } else {
+        link.removeAttribute('aria-current');
+      }
       link.classList.toggle('active', link.dataset.view === view);
     });
+    if (activeLink && activeLink.parentElement) {
+      const nav = activeLink.parentElement;
+      if (nav.scrollWidth > nav.clientWidth) {
+        const navRect = nav.getBoundingClientRect();
+        const linkRect = activeLink.getBoundingClientRect();
+        if (linkRect.left < navRect.left || linkRect.right > navRect.right) {
+          nav.scrollLeft += (linkRect.left - navRect.left) - (navRect.width - linkRect.width) / 2;
+        }
+      }
+    }
+    window.scrollTo(0, 0);
 
     activeView = view;
     if (options.updateHash !== false) {
@@ -2487,10 +2538,10 @@ async function actionDeleteAccount(username) {
       const badgeClass = actionBadgeMap[actionKey] || 'badge-other';
       return `
         <tr>
-          <td style="color:#aaa">${escapeHtml(log.timestamp || '-')}</td>
-          <td style="font-weight:600; color:#fff">${escapeHtml(log.username || '-')}</td>
-          <td><span style="color:var(--accent-2)">${escapeHtml(log.role || '-')}</span></td>
-          <td><span class="${badgeClass}">${escapeHtml(log.action || '-')}</span></td>
+          <td data-label="Timestamp" style="color:var(--ink-2)">${escapeHtml(log.timestamp || '-')}</td>
+          <td data-label="Username" style="font-weight:600; color:var(--ink-1)">${escapeHtml(log.username || '-')}</td>
+          <td data-label="Role"><span style="color:var(--accent-1-dark)">${escapeHtml(log.role || '-')}</span></td>
+          <td data-label="Action"><span class="${badgeClass}">${escapeHtml(log.action || '-')}</span></td>
         </tr>
       `;
     }).join('');

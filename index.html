@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" href="./Logo_Sispala.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="style.css?v=3">
+  <link rel="stylesheet" href="style.css?v=5">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=JetBrains+Mono:wght@500&display=swap" />
   <link rel="preload" as="image" href="./Logo_UNS.png">
   <script src="hls.min.js?v=2" defer></script>
@@ -420,7 +420,7 @@
       </div>
 
       <div class="log-table-wrapper" style="max-height: 250px; overflow-y: auto; width: 100%;">
-        <table class="log-table" style="width: 100%; border-collapse: collapse; text-align: left; font-size: 12px;">
+        <table id="audio-library-table" class="log-table" style="width: 100%; border-collapse: collapse; text-align: left; font-size: 12px;">
           <thead>
             <tr>
               <th>Filename</th>
@@ -458,11 +458,15 @@
         <option value="cam4">Camera 4 Log (cam4.log)</option>
       </select>
 
-      <div id="logDateRangeContainer" style="display: flex; gap: 6px; align-items: center; border-left: 1px solid var(--stroke-2); padding-left: 10px; border-right: 1px solid var(--stroke-2); padding-right: 10px;">
-        <span style="font-size: 11px; color: var(--ink-2);">Since:</span>
-        <input type="date" id="logSinceDate" onchange="fetchSystemLogs()" style="width: auto; padding: 4px 8px; font-size: 11px; border-radius: 8px; border: 1px solid var(--stroke-2); background: #121a28; color: white;">
-        <span style="font-size: 11px; color: var(--ink-2);">Until:</span>
-        <input type="date" id="logUntilDate" onchange="fetchSystemLogs()" style="width: auto; padding: 4px 8px; font-size: 11px; border-radius: 8px; border: 1px solid var(--stroke-2); background: #121a28; color: white;">
+      <div id="logDateRangeContainer" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; border-left: 1px solid var(--stroke-2); padding-left: 10px; border-right: 1px solid var(--stroke-2); padding-right: 10px;">
+        <label class="log-date-field" for="logSinceDate">
+          <span>Since:</span>
+          <input type="date" id="logSinceDate" onchange="fetchSystemLogs()" style="width: auto; padding: 4px 8px; font-size: 11px; border-radius: 8px; border: 1px solid var(--stroke-2); background: #121a28; color: white;">
+        </label>
+        <label class="log-date-field" for="logUntilDate">
+          <span>Until:</span>
+          <input type="date" id="logUntilDate" onchange="fetchSystemLogs()" style="width: auto; padding: 4px 8px; font-size: 11px; border-radius: 8px; border: 1px solid var(--stroke-2); background: #121a28; color: white;">
+        </label>
       </div>
 
       <select id="logLimitSelect" onchange="fetchSystemLogs()" style="width: auto; margin-bottom: 0; padding: 6px 12px; font-size: 11px;">
@@ -534,6 +538,6 @@
 </div>
 </div>
 
-<script src="script.js?v=3"></script>
+<script src="script.js?v=5"></script>
 </body>
 </html>
