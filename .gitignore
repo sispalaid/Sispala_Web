@@ -12,7 +12,8 @@ active_storage.txt
 sessions/
 mediamtx
 mediamtx.yml
-mediamtx.tar.gzaudio_config.json
+mediamtx.tar.gz
+audio_config.json
 auto.crt
 auto.key
 storage.lock
