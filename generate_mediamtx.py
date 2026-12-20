@@ -38,8 +38,21 @@ def main():
             paths.append("\n".join(cam_lines))
     
     config = f"""# MediaMTX configuration (generated dynamically)
+# MediaMTX is only a local RTSP proxy for the camera/yolo processes.
+# Keep RTSP on loopback and disable all unused network protocols.
 logLevel: warn
-rtspAddress: :8554
+rtsp: true
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [tcp]
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+moq: no
+api: no
+metrics: no
+pprof: no
+playback: no
 
 paths:
 {"\n".join(paths)}
