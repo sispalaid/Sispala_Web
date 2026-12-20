@@ -63,6 +63,8 @@ const streams = [
   let activeView = null;
   const viewIntervals = new Map();
   let lastRecordingsCam = null;
+  let playbackMode = 'timeline';
+  let playbackModeInitialized = false;
 
   function escapeHtml(value) {
     return String(value === null || value === undefined ? '' : value)
@@ -709,6 +711,85 @@ async function loginAsGuest() {
   }
   window.togglePlaybackFilters = togglePlaybackFilters;
 
+  function normalizePlaybackMode(mode) {
+    return mode === 'list' ? 'list' : 'timeline';
+  }
+
+  function getSavedPlaybackMode() {
+    try {
+      const saved = localStorage.getItem('playback_mode');
+      if (saved === 'timeline' || saved === 'list') return saved;
+    } catch (e) {}
+    return 'timeline';
+  }
+
+  function setPlaybackMode(mode, options = {}) {
+    const nextMode = normalizePlaybackMode(mode);
+    const changed = nextMode !== playbackMode;
+    playbackMode = nextMode;
+
+    const panel = document.getElementById('playback-panel');
+    if (panel) panel.dataset.playbackMode = nextMode;
+
+    document.querySelectorAll('.playback-mode-tab').forEach(tab => {
+      const selected = tab.dataset.mode === nextMode;
+      tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      tab.tabIndex = selected ? 0 : -1;
+    });
+
+    const timelinePanel = document.getElementById('playback-timeline-panel');
+    const listPanel = document.getElementById('playback-list-panel');
+    const timelineActions = document.getElementById('playbackTimelineActions');
+    const displaySection = document.getElementById('pbDisplaySection');
+    if (timelinePanel) timelinePanel.hidden = nextMode !== 'timeline';
+    if (listPanel) listPanel.hidden = nextMode !== 'list';
+    if (timelineActions) timelineActions.hidden = nextMode !== 'timeline';
+    if (displaySection) displaySection.hidden = nextMode !== 'list';
+
+    try { localStorage.setItem('playback_mode', nextMode); } catch (e) {}
+
+    if (nextMode === 'list' && changed) {
+      continuousPlayback = false;
+      if (historyPlayer) {
+        try { historyPlayer.pause(); } catch (e) {}
+      }
+    }
+    if (nextMode === 'timeline') {
+      requestAnimationFrame(() => { drawNVRTimeline(); });
+    }
+    return nextMode;
+  }
+  window.setPlaybackMode = setPlaybackMode;
+
+  function initPlaybackMode() {
+    const tabs = document.getElementById('playbackModeTabs');
+    if (tabs && !tabs.dataset.bound) {
+      tabs.dataset.bound = '1';
+      tabs.addEventListener('keydown', (event) => {
+        const tab = event.target && event.target.closest ? event.target.closest('.playback-mode-tab') : null;
+        if (!tab) return;
+        const allTabs = Array.from(tabs.querySelectorAll('.playback-mode-tab'));
+        const index = allTabs.indexOf(tab);
+        if (index < 0) return;
+        let nextIndex = index;
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (index + 1) % allTabs.length;
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (index - 1 + allTabs.length) % allTabs.length;
+        else if (event.key === 'Home') nextIndex = 0;
+        else if (event.key === 'End') nextIndex = allTabs.length - 1;
+        else return;
+        event.preventDefault();
+        allTabs[nextIndex].focus();
+        allTabs[nextIndex].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      });
+    }
+    if (!playbackModeInitialized) {
+      playbackModeInitialized = true;
+      setPlaybackMode(getSavedPlaybackMode(), { initial: true });
+    } else {
+      setPlaybackMode(playbackMode, { initial: true });
+    }
+  }
+
   function initPlaybackFilterControls() {
     const rangeEl = document.getElementById('pbDateRange');
     if (!rangeEl) return;
@@ -934,7 +1015,8 @@ async function loginAsGuest() {
     }
     const frag = document.createDocumentFragment();
     playbackListItems.forEach(file => {
-      const item = document.createElement('div');
+      const item = document.createElement('button');
+      item.type = 'button';
       item.className = 'file-item';
       item.dataset.filename = file.filename;
       item.dataset.cam = file.cam;
@@ -965,6 +1047,10 @@ async function loginAsGuest() {
       if (file.summary && Object.keys(file.summary).length > 0) {
         updateFileItemBadge(item, { summary: file.summary });
       }
+      const playSpan = document.createElement('span');
+      playSpan.className = 'file-item-play';
+      playSpan.textContent = T('Play');
+      item.appendChild(playSpan);
       if (selectedRecording && selectedRecording.cam === file.cam && selectedRecording.name === file.filename) {
         item.classList.add('selected');
         currentSelectedFileEl = item;
@@ -1139,6 +1225,7 @@ async function loginAsGuest() {
 
   async function playRecordingFromList(file) {
     if (!file) return;
+    if (playbackMode !== 'timeline') setPlaybackMode('timeline');
     const fileDate = file.filename.slice(0, 10);
     activeTimelineCam = file.cam;
     const camSelect = document.getElementById('camSelect');
@@ -2782,6 +2869,7 @@ async function actionDeleteAccount(username) {
     playback: {
       enter() {
         if (currentUserRole !== 'admin' && currentUserRole !== 'superadmin') return;
+        initPlaybackMode();
         if (!playbackInitialized) {
           playbackInitialized = true;
           initPlaybackFilterControls();

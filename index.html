@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" href="./Logo_Sispala.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="style.css?v=9">
+  <link rel="stylesheet" href="style.css?v=10">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&family=JetBrains+Mono:wght@500&display=swap" />
   <link rel="preload" as="image" href="./Logo_UNS.png">
   <script src="hls.min.js?v=2" defer></script>
@@ -134,23 +134,32 @@
     <h3 style="font-size: 15px; text-transform: uppercase; letter-spacing: 1.2px;">RECORDING PLAYBACK (NVR)</h3>
     <div class="playback-actions">
       <button type="button" class="btn-filter-toggle" id="togglePlaybackFilters" onclick="togglePlaybackFilters()" aria-expanded="true" aria-controls="playback-filters">Filters</button>
-      <div class="playback-speed-wrap">
-        <label for="playbackSpeedSelect" style="font-size: 11px; color: var(--ink-2); font-weight: 600;">Speed:</label>
-        <select id="playbackSpeedSelect" onchange="changePlaybackSpeed(this.value)">
-          <option value="0.5">0.5x</option>
-          <option value="1" selected>1x Normal</option>
-          <option value="1.25">1.25x</option>
-          <option value="1.5">1.5x</option>
-          <option value="2">2x</option>
-          <option value="4">4x</option>
-          <option value="8">8x</option>
-          <option value="10">10x</option>
-        </select>
+      <div class="playback-timeline-actions" id="playbackTimelineActions">
+        <div class="playback-speed-wrap">
+          <label for="playbackSpeedSelect" style="font-size: 11px; color: var(--ink-2); font-weight: 600;">Speed:</label>
+          <select id="playbackSpeedSelect" onchange="changePlaybackSpeed(this.value)">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x Normal</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+            <option value="8">8x</option>
+            <option value="10">10x</option>
+          </select>
+        </div>
+        <button class="btn-event-skip" onclick="jumpToPrevEvent()" title="Lompat ke deteksi sebelumnya">Prev Event</button>
+        <button class="btn-event-skip" onclick="jumpToNextEvent()" title="Lompat ke deteksi berikutnya">Next Event</button>
+        <button class="btn-jump" onclick="openJumpModal()">Jump to Time</button>
+        <span id="playing-now" style="font-size: 12px; color: var(--ink-2);">Pilih file untuk diputar</span>
       </div>
-      <button class="btn-event-skip" onclick="jumpToPrevEvent()" title="Lompat ke deteksi sebelumnya">Prev Event</button>
-      <button class="btn-event-skip" onclick="jumpToNextEvent()" title="Lompat ke deteksi berikutnya">Next Event</button>
-      <button class="btn-jump" onclick="openJumpModal()">Jump to Time</button>
-      <span id="playing-now" style="font-size: 12px; color: var(--ink-2);">Pilih file untuk diputar</span>
+    </div>
+  </div>
+
+  <div class="playback-mode-bar">
+    <div class="playback-mode-tabs" id="playbackModeTabs" role="tablist" aria-label="Playback mode">
+      <button type="button" class="playback-mode-tab" id="pbTabTimeline" role="tab" aria-selected="true" tabindex="0" data-mode="timeline" onclick="setPlaybackMode('timeline')">Timeline</button>
+      <button type="button" class="playback-mode-tab" id="pbTabList" role="tab" aria-selected="false" tabindex="-1" data-mode="list" onclick="setPlaybackMode('list')">List</button>
     </div>
   </div>
 
@@ -220,7 +229,7 @@
           <div id="pbLabelChips" class="filter-chips"></div>
         </div>
       </details>
-      <details class="filter-section" open>
+      <details class="filter-section filter-section--list-only" id="pbDisplaySection" open hidden>
         <summary>Display</summary>
         <div class="filter-section-body">
           <label for="pbPageSize" class="filter-small-label">Item per halaman</label>
@@ -241,7 +250,7 @@
 
     <div class="playback-content">
       <div id="playback-active-filters" class="active-filters" hidden></div>
-      <div class="playback-container">
+      <div class="playback-container playback-container--timeline" id="playback-timeline-panel" role="tabpanel" aria-labelledby="pbTabTimeline">
         <div class="playback-video-wrapper">
           <video id="historyPlayer" controls preload="metadata" playsinline style="width: 100%; border-radius: 8px;"></video>
           <!-- Hidden players for multi-buffering adjacent minutes (before & after) -->
@@ -288,7 +297,9 @@
             </div>
           </div>
         </div>
+      </div>
 
+      <div class="playback-list-panel" id="playback-list-panel" role="tabpanel" aria-labelledby="pbTabList" hidden>
         <div class="playback-list-wrapper">
           <div class="playback-list-header">
             <div>
@@ -675,7 +686,7 @@
 </div>
 </div>
 
-<script src="i18n.js?v=2"></script>
-<script src="script.js?v=9"></script>
+<script src="i18n.js?v=3"></script>
+<script src="script.js?v=10"></script>
 </body>
 </html>
