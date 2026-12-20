@@ -360,6 +360,7 @@ const PUBLIC_ROOT_FILES = new Set([
     '/index.html',
     '/style.css',
     '/script.js',
+    '/i18n.js',
     '/hls.min.js',
     '/Logo_Sispala.png',
     '/Logo_UNS.png'
@@ -524,7 +525,7 @@ app.post('/api/login', (req, res) => {
             saveUsers(users);
         }
         req.session.user = { username: user.username, role: user.role };
-        logReq(req, 'LOGIN', 'Login berhasil sebagai ' + user.role);
+        logReq(req, 'LOGIN', 'Login successful as ' + user.role);
         console.log(`[LOGIN SUCCESS] ${user.username} berhasil masuk.`);
         return res.json({ success: true, role: user.role });
     }
@@ -534,7 +535,7 @@ app.post('/api/login', (req, res) => {
         String(username || 'unknown').slice(0, 64),
         'guest',
         'LOGIN_FAILED',
-        user ? 'Password salah untuk akun ' + user.username : 'Username tidak ditemukan: ' + String(username || '').slice(0, 64),
+        user ? 'Wrong password for account ' + user.username : 'Username not found: ' + String(username || '').slice(0, 64),
         clientMeta(req)
     );
     if (user) {
@@ -554,7 +555,7 @@ app.post('/api/guest-login', (req, res) => {
         return res.status(404).json({ success: false, message: 'Akun guest belum tersedia.' });
     }
     req.session.user = { username: guest.username, role: 'guest' };
-    logReq(req, 'GUEST_LOGIN', 'Login sebagai tamu menggunakan akun ' + guest.username);
+    logReq(req, 'GUEST_LOGIN', 'Logged in as guest using account ' + guest.username);
     return res.json({ success: true, role: 'guest' });
 });
 
@@ -570,7 +571,7 @@ app.get('/api/check-session', (req, res) => {
 app.post('/api/logout', (req, res) => {
     if (req.session && req.session.user) {
         // CATAT LOG LOGOUT
-        logReq(req, 'LOGOUT', 'Logout dari sesi');
+        logReq(req, 'LOGOUT', 'Logged out of session');
     }
     req.session.destroy(() => {
         res.json({ success: true });

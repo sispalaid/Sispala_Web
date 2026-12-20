@@ -6,6 +6,8 @@ const streams = [
   ];
 
   const LIVE_DELAY_SEC = 5;
+  const T = (text, params) => (window.I18N ? window.I18N.t(text, params) : text);
+  const LM = (message) => (window.I18N ? window.I18N.localize(message) : message);
 
   let recordingsIndex = [];
   let selectedRecording = null;
@@ -154,7 +156,7 @@ const streams = [
     // Show clean user notice
     const errorEl = document.getElementById('login-error') || document.getElementById('error-message');
     if (errorEl) {
-      errorEl.innerText = customMessage || 'Sesi Anda telah berakhir. Silakan login kembali.';
+      errorEl.innerText = customMessage || T('Your session has expired. Please log in again.');
       errorEl.style.display = 'block';
     }
     const usernameInput = document.getElementById('username');
@@ -164,7 +166,7 @@ const streams = [
 
   function checkAuthStatus(response, customMessage) {
     if (response && response.status === 401) {
-      triggerSessionExpired(customMessage || 'Sesi Anda telah berakhir. Silakan login kembali.');
+      triggerSessionExpired(customMessage || T('Your session has expired. Please log in again.'));
       return false;
     }
     if (response && response.status === 403) {
@@ -178,7 +180,7 @@ const streams = [
   setInterval(() => {
     if (currentUserRole && currentUserRole !== 'guest') {
       if (Date.now() - lastUserActivity >= IDLE_TIMEOUT_MS) {
-        triggerSessionExpired('⚠️ Sesi Anda telah berakhir karena tidak ada aktivitas selama 30 menit. Silakan login kembali.');
+        triggerSessionExpired(T('Your session expired due to inactivity for 30 minutes. Please log in again.'));
       }
     }
   }, 10000);
@@ -262,7 +264,7 @@ const streams = [
   }
   function toggleFs(cell) {
     const entering = fsElement() !== cell;
-    if (window.logActivity) window.logActivity('FULLSCREEN_TOGGLE', (entering ? 'Masuk' : 'Keluar') + ' fullscreen kamera ' + (cell.id || ''));
+    if (window.logActivity) window.logActivity('FULLSCREEN_TOGGLE', `${entering ? 'Entered' : 'Exited'} camera fullscreen ${cell.id || ''}`.trim());
     if (!entering) { exitFs(); } else { requestFs(cell); }
   }
 
@@ -270,8 +272,8 @@ const streams = [
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'cam-fs-btn';
-    btn.setAttribute('aria-label', 'Fullscreen kamera');
-    btn.setAttribute('title', 'Fullscreen (ESC untuk keluar)');
+    btn.setAttribute('aria-label', T('Camera fullscreen'));
+    btn.setAttribute('title', T('Fullscreen (ESC to exit)'));
     btn.innerHTML = EXPAND_SVG;
     btn.addEventListener('click', function (e) {
       e.preventDefault();
@@ -299,7 +301,7 @@ const streams = [
       var cell = btn.closest ? btn.closest('.cam-cell') : null;
       var on = cell && active === cell;
       btn.innerHTML = on ? COMPRESS_SVG : EXPAND_SVG;
-      btn.setAttribute('title', on ? 'Keluar fullscreen (ESC)' : 'Fullscreen (ESC untuk keluar)');
+      btn.setAttribute('title', on ? T('Exit fullscreen (ESC)') : T('Fullscreen (ESC to exit)'));
     }
   }
 
@@ -328,6 +330,7 @@ const streams = [
 })();
 
   const grid = document.getElementById('video-grid');
+  const camStatusState = {};
   streams.forEach(stream => {
     const cell = document.createElement('div');
     cell.className = 'cam-cell';
@@ -343,7 +346,8 @@ const streams = [
     const status = document.createElement('span');
     status.className = 'cam-status-tag';
     status.id = `cam-status-${stream.id}`;
-    status.textContent = 'Connecting';
+    status.textContent = T('Connecting');
+    camStatusState[stream.id] = { state: 'connecting', textKey: 'Connecting' };
 
     const name = document.createElement('span');
     name.className = 'cam-name-tag';
@@ -359,10 +363,11 @@ const streams = [
   const hlsInstances = [];
   const hlsRetryTimers = [];
 
-  function setCamStatus(id, state, text) {
+  function setCamStatus(id, state, textKey) {
+    camStatusState[id] = { state, textKey };
     const el = document.getElementById(`cam-status-${id}`);
     if (!el) return;
-    el.textContent = text;
+    el.textContent = T(textKey);
     el.classList.toggle('is-online', state === 'online');
     el.classList.toggle('is-offline', state === 'offline');
   }
@@ -492,7 +497,7 @@ const streams = [
     if (sel && parseFloat(sel.value) !== currentPlaybackSpeed) {
       sel.value = String(currentPlaybackSpeed);
     }
-    logActivity('PLAYBACK_SPEED', `Kecepatan playback ${currentPlaybackSpeed}x${selectedRecording ? ' file=' + selectedRecording.name : ''}`);
+    logActivity('PLAYBACK_SPEED', `Playback speed ${currentPlaybackSpeed}x${selectedRecording ? ' file=' + selectedRecording.name : ''}`);
   }
   window.changePlaybackSpeed = changePlaybackSpeed;
 
@@ -546,7 +551,7 @@ async function loginAsGuest() {
     const msgEl = document.getElementById('login-error');
     if (msgEl) {
         msgEl.style.color = 'var(--accent-2)';
-        msgEl.textContent = 'Menghubungkan sebagai Guest...';
+        msgEl.textContent = T('Connecting as guest...');
     }
     try {
         const res = await fetch('/api/guest-login', {
@@ -558,17 +563,17 @@ async function loginAsGuest() {
         if (res.ok && data.success) {
             if (msgEl) {
                 msgEl.style.color = 'var(--accent-1)';
-                msgEl.textContent = 'Login Guest Berhasil! Memuat halaman...';
+                msgEl.textContent = T('Guest login successful! Loading page...');
             }
             window.location.reload();
         } else if (msgEl) {
             msgEl.style.color = 'var(--accent-3)';
-            msgEl.textContent = data.message || data.error || 'Gagal login sebagai Guest.';
+            msgEl.textContent = LM(data.message || data.error) || T('Guest login failed.');
         }
     } catch (e) {
         if (msgEl) {
             msgEl.style.color = 'var(--accent-3)';
-            msgEl.textContent = 'Terjadi kesalahan jaringan.';
+            msgEl.textContent = T('A network error occurred.');
         }
     }
 }
@@ -646,7 +651,7 @@ async function loginAsGuest() {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = 'x';
-      btn.title = 'Hapus filter ' + label;
+      btn.title = T('Remove filter {name}', { name: label });
       btn.addEventListener('click', () => {
         playbackFilterLabels = playbackFilterLabels.filter(l => l !== label);
         renderPlaybackLabelChips();
@@ -669,7 +674,11 @@ async function loginAsGuest() {
       if (!checkAuthStatus(res) || !res.ok) return;
       const data = await res.json();
       if (!data.success || !Array.isArray(data.labels)) return;
-      select.innerHTML = '<option value="">Tambah objek deteksi...</option>';
+      select.innerHTML = '';
+      const placeholderOpt = document.createElement('option');
+      placeholderOpt.value = '';
+      placeholderOpt.textContent = T('Add detection object...');
+      select.appendChild(placeholderOpt);
       data.labels.forEach(item => {
         const opt = document.createElement('option');
         opt.value = item.label;
@@ -690,7 +699,7 @@ async function loginAsGuest() {
     try { localStorage.setItem('playback_filters_collapsed', String(collapsed)); } catch (e) {}
     if (btn) {
       btn.setAttribute('aria-expanded', String(!collapsed));
-      btn.textContent = collapsed ? 'Tampilkan Filter' : 'Sembunyikan Filter';
+      btn.textContent = collapsed ? T('Show Filters') : T('Hide Filters');
     }
   }
   function togglePlaybackFilters() {
@@ -742,25 +751,28 @@ async function loginAsGuest() {
     const chips = [];
     const f = appliedPlaybackFilters;
     if (f.dateRange && f.dateRange !== 'last7days') {
-      const labelMap = { today: 'Hari ini', yesterday: 'Kemarin', last30days: '30 hari terakhir', custom: 'Rentang khusus' };
-      let dateLabel = labelMap[f.dateRange] || f.dateRange;
+      const dateRangeLabel = f.dateRange === 'today' ? T('Today')
+        : f.dateRange === 'yesterday' ? T('Yesterday')
+        : f.dateRange === 'last30days' ? T('Last 30 days')
+        : f.dateRange === 'custom' ? T('Custom range') : T('Last 7 days');
+      let dateLabel = dateRangeLabel;
       if (f.dateRange === 'custom' && f.startMs && f.endMs) {
         const sd = new Date(f.startMs); const ed = new Date(f.endMs - 1000);
         dateLabel = `${formatLocalDate(sd)} ${pad2(sd.getHours())}:${pad2(sd.getMinutes())} - ${formatLocalDate(ed)} ${pad2(ed.getHours())}:${pad2(ed.getMinutes())}`;
       }
-      chips.push({ key: 'dateRange', label: 'Tanggal: ' + dateLabel });
+      chips.push({ key: 'dateRange', label: T('Date: {label}', { label: dateLabel }) });
     }
     if (f.cams.length < 4) {
-      f.cams.forEach(cam => chips.push({ key: 'cams', value: cam, label: 'Kamera: ' + (CAMERA_SHORT[cam] || cam) }));
+      f.cams.forEach(cam => chips.push({ key: 'cams', value: cam, label: T('Camera: {label}', { label: (CAMERA_SHORT[cam] || cam) }) }));
     }
-    if (f.hasDetection === 'yes') chips.push({ key: 'hasDetection', label: 'Dengan deteksi' });
-    if (f.hasDetection === 'no') chips.push({ key: 'hasDetection', label: 'Tanpa deteksi' });
-    (f.labels || []).forEach(label => chips.push({ key: 'label', value: label, label: 'Objek: ' + label }));
+    if (f.hasDetection === 'yes') chips.push({ key: 'hasDetection', label: T('With detections') });
+    if (f.hasDetection === 'no') chips.push({ key: 'hasDetection', label: T('Without detections') });
+    (f.labels || []).forEach(label => chips.push({ key: 'label', value: label, label: T('Object: {label}', { label }) }));
     if (chips.length === 0) { wrap.hidden = true; return; }
     wrap.hidden = false;
     const prefix = document.createElement('span');
     prefix.className = 'active-filters-label';
-    prefix.textContent = 'Filter aktif:';
+    prefix.textContent = T('Active filters:');
     wrap.appendChild(prefix);
     chips.forEach(chipDef => {
       const chip = document.createElement('span');
@@ -769,7 +781,7 @@ async function loginAsGuest() {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = 'x';
-      btn.title = 'Hapus filter';
+      btn.title = T('Remove filter');
       btn.addEventListener('click', () => removePlaybackFilter(chipDef.key, chipDef.value));
       chip.appendChild(btn);
       wrap.appendChild(chip);
@@ -819,7 +831,7 @@ async function loginAsGuest() {
       const edEl = document.getElementById('pbEndDate');
       const etEl = document.getElementById('pbEndTime');
       if (!sdEl || !stEl || !edEl || !etEl || !sdEl.value || !edEl.value) {
-        return { error: 'Lengkapi tanggal mulai dan selesai untuk rentang khusus.' };
+        return { error: 'Complete start and end dates for the custom range.' };
       }
       const [sy, sm, sday] = sdEl.value.split('-').map(Number);
       const [sh, smin] = (stEl.value || '00:00').split(':').map(Number);
@@ -828,7 +840,7 @@ async function loginAsGuest() {
       startMs = new Date(sy, sm - 1, sday, sh, smin, 0, 0).getTime();
       endMs = new Date(ey, em - 1, eday, eh, emin, 59, 999).getTime() + 1;
       if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-        return { error: 'Waktu selesai harus setelah waktu mulai.' };
+        return { error: 'End time must be after start time.' };
       }
     } else {
       const preset = computePlaybackPresetRange(dateRange);
@@ -836,7 +848,7 @@ async function loginAsGuest() {
       endMs = preset.endMs;
     }
     const cams = getSelectedPlaybackCamsFromControls();
-    if (cams.length === 0) return { error: 'Pilih minimal satu kamera.' };
+    if (cams.length === 0) return { error: 'Select at least one camera.' };
     const detectionEl = document.getElementById('pbDetectionFilter');
     const hasDetection = detectionEl ? detectionEl.value : 'all';
     const pageEl = document.getElementById('pbPageSize');
@@ -853,7 +865,7 @@ async function loginAsGuest() {
     const draft = readPlaybackFilterDraft();
     if (draft.error) {
       if (errEl) {
-        errEl.textContent = draft.error;
+        errEl.textContent = T(draft.error);
         errEl.hidden = false;
       }
       return;
@@ -902,7 +914,7 @@ async function loginAsGuest() {
     initPlaybackFilterControls();
     if (playbackFilterLabels.length) { playbackFilterLabels = []; renderPlaybackLabelChips(); }
     await applyPlaybackFilters({ silent: true, keepSidebarOpen: false });
-    logActivity('FILTER_RESET', 'Mereset semua filter playback');
+    logActivity('FILTER_RESET', 'Reset all playback filters');
   }
   window.resetPlaybackFilters = resetPlaybackFilters;
 
@@ -914,7 +926,9 @@ async function loginAsGuest() {
       const note = document.createElement('div');
       note.className = 'playback-empty-note';
       const idxBuilding = Boolean(lastPlaybackIndexStatus && lastPlaybackIndexStatus.building);
-      note.textContent = idxBuilding ? 'Index rekaman sedang dibangun di server. Coba Refresh beberapa saat lagi.' : 'Tidak ada rekaman yang cocok dengan filter.';
+      note.textContent = idxBuilding
+        ? T('Recording index is being built on the server. Try Refresh again shortly.')
+        : T('No recordings match the filters.');
       fileListDiv.appendChild(note);
       return;
     }
@@ -992,7 +1006,13 @@ async function loginAsGuest() {
       if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (!data.success) {
-        if (fileListDiv) fileListDiv.innerHTML = '<div class="playback-empty-note">Gagal memuat rekaman.</div>';
+        if (fileListDiv) fileListDiv.innerHTML = '';
+        if (fileListDiv) {
+          const errNote = document.createElement('div');
+          errNote.className = 'playback-empty-note';
+          errNote.textContent = T('Failed to load recordings.');
+          fileListDiv.appendChild(errNote);
+        }
         return;
       }
       lastPlaybackIndexStatus = data.indexing || null;
@@ -1002,18 +1022,24 @@ async function loginAsGuest() {
       playbackTotalPages = Math.max(1, Number(pg.pages) || 1);
       if (playbackPage > playbackTotalPages) playbackPage = playbackTotalPages;
       if (totalEl) {
-        let text = `${playbackTotal.toLocaleString('id-ID')} rekaman`;
-        if (lastPlaybackIndexStatus && lastPlaybackIndexStatus.building) text += ' (index sedang diperbarui...)';
+        let text = T('{n} recordings', { n: playbackTotal.toLocaleString(window.I18N ? window.I18N.locale() : undefined) });
+        if (lastPlaybackIndexStatus && lastPlaybackIndexStatus.building) text += T(' (index updating...)');
         totalEl.textContent = text;
       }
       if (paginationEl) paginationEl.hidden = playbackTotalPages <= 1;
-      if (pageInfo) pageInfo.textContent = `Halaman ${playbackPage} / ${playbackTotalPages}`;
+      if (pageInfo) pageInfo.textContent = T('Page {page} / {pages}', { page: playbackPage, pages: playbackTotalPages });
       if (prevBtn) prevBtn.disabled = playbackPage <= 1;
       if (nextBtn) nextBtn.disabled = playbackPage >= playbackTotalPages;
       renderPlaybackList();
     } catch (e) {
       console.error('Gagal memuat daftar rekaman:', e);
-      if (fileListDiv) fileListDiv.innerHTML = '<div class="playback-empty-note">Koneksi error saat memuat rekaman.</div>';
+      if (fileListDiv) fileListDiv.innerHTML = '';
+      if (fileListDiv) {
+        const errNote = document.createElement('div');
+        errNote.className = 'playback-empty-note';
+        errNote.textContent = T('Connection error while loading recordings.');
+        fileListDiv.appendChild(errNote);
+      }
     } finally {
       playbackListLoading = false;
     }
@@ -1021,7 +1047,7 @@ async function loginAsGuest() {
   window.fetchPlaybackList = fetchPlaybackList;
 
   async function refreshPlaybackList() {
-    logActivity('RECORDING_REFRESH', `Refresh daftar rekaman page=${playbackPage}`);
+    logActivity('RECORDING_REFRESH', `Refreshed recording list page=${playbackPage}`);
     await fetchPlaybackList({ refresh: true });
     await loadPlaybackLabelOptions();
     if (selectedNVRDate && activeTimelineCam) {
@@ -1036,7 +1062,7 @@ async function loginAsGuest() {
     const nextPage = Math.min(playbackTotalPages, Math.max(1, playbackPage + delta));
     if (nextPage === playbackPage) return;
     playbackPage = nextPage;
-    logActivity('FILTER_PAGE', `Pindah halaman rekaman ke ${playbackPage}`);
+    logActivity('FILTER_PAGE', `Changed recording page to ${playbackPage}`);
     fetchPlaybackList();
   }
   window.changePlaybackPage = changePlaybackPage;
@@ -1049,7 +1075,7 @@ async function loginAsGuest() {
     const orderBtn = document.getElementById('playbackSortOrderBtn');
     if (orderBtn) orderBtn.textContent = playbackSort.order.toUpperCase();
     playbackPage = 1;
-    logActivity('FILTER_SORT', `Urutkan rekaman berdasarkan ${playbackSort.field} ${playbackSort.order}`);
+    logActivity('FILTER_SORT', `Sorted recordings by ${playbackSort.field} ${playbackSort.order}`);
     fetchPlaybackList();
   }
   window.applyPlaybackSort = applyPlaybackSort;
@@ -1059,7 +1085,7 @@ async function loginAsGuest() {
     const orderBtn = document.getElementById('playbackSortOrderBtn');
     if (orderBtn) orderBtn.textContent = playbackSort.order.toUpperCase();
     playbackPage = 1;
-    logActivity('FILTER_SORT', `Urutkan rekaman berdasarkan ${playbackSort.field} ${playbackSort.order}`);
+    logActivity('FILTER_SORT', `Sorted recordings by ${playbackSort.field} ${playbackSort.order}`);
     fetchPlaybackList();
   }
   window.togglePlaybackSortOrder = togglePlaybackSortOrder;
@@ -1231,7 +1257,7 @@ async function loginAsGuest() {
     const zoomNow = Date.now();
     if (zoomNow - lastTimelineZoomLog > 800) {
       lastTimelineZoomLog = zoomNow;
-      logActivity('TIMELINE_ZOOM', `Zoom timeline ${timelineWindowHours} jam`);
+      logActivity('TIMELINE_ZOOM', `Timeline zoom ${timelineWindowHours} hours`);
     }
     
     // Update active button state
@@ -1385,7 +1411,7 @@ async function loginAsGuest() {
 
     const dateLabel = document.getElementById('nvr-timeline-date');
     if (dateLabel) {
-      dateLabel.textContent = selectedNVRDate ? `Footage: ${selectedNVRDate}` : 'Footage: -';
+      dateLabel.textContent = selectedNVRDate ? T('Footage: {date}', { date: selectedNVRDate }) : T('Footage: -');
     }
 
     // Sync track scroll position to current video playback time
@@ -1414,9 +1440,9 @@ async function loginAsGuest() {
   }
 
   function jumpToNextEvent() {
-    logActivity('EVENT_NEXT', `Cari event deteksi berikutnya cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
+    logActivity('EVENT_NEXT', `Search next detection event cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
     if (!nvrDetectionEvents || nvrDetectionEvents.length === 0) {
-      alert('Tidak ada event deteksi untuk rekaman tanggal ini.');
+      alert(T('No detection events for this recording date.'));
       return;
     }
     const currentSec = getCurrentPlaybackSecondsFromMidnight();
@@ -1432,9 +1458,9 @@ async function loginAsGuest() {
   window.jumpToNextEvent = jumpToNextEvent;
 
   function jumpToPrevEvent() {
-    logActivity('EVENT_PREV', `Cari event deteksi sebelumnya cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
+    logActivity('EVENT_PREV', `Search previous detection event cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
     if (!nvrDetectionEvents || nvrDetectionEvents.length === 0) {
-      alert('Tidak ada event deteksi untuk rekaman tanggal ini.');
+      alert(T('No detection events for this recording date.'));
       return;
     }
     const currentSec = getCurrentPlaybackSecondsFromMidnight();
@@ -1495,7 +1521,7 @@ async function loginAsGuest() {
     const seekH = Math.floor(secondsFromMidnight / 3600);
     const seekM = Math.floor((secondsFromMidnight % 3600) / 60);
     const seekS = Math.floor(secondsFromMidnight % 60);
-    logActivity('TIMELINE_SEEK', `Tanggal ${selectedNVRDate} waktu ${pad2(seekH)}:${pad2(seekM)}:${pad2(seekS)} cam=${activeTimelineCam}`);
+    logActivity('TIMELINE_SEEK', `Date ${selectedNVRDate} time ${pad2(seekH)}:${pad2(seekM)}:${pad2(seekS)} cam=${activeTimelineCam}`);
     const [year, month, day] = selectedNVRDate.split('-').map(Number);
     const targetMs = new Date(year, month - 1, day, 0, 0, 0).getTime() + (secondsFromMidnight * 1000);
 
@@ -1522,7 +1548,7 @@ async function loginAsGuest() {
         const d = new Date(nextFile.timestampMs);
         const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
         if (playingNowSpan) {
-          playingNowSpan.innerText = `⚠️ Tidak ada rekaman di jam ini (Melompat ke rekaman berikutnya: ${timeStr})`;
+          playingNowSpan.innerText = T('No recording at this hour (jumping to next recording: {time})', { time: timeStr });
           playingNowSpan.style.color = '#f39c12';
         }
         playFileAtOffset(nextFile.name, 0);
@@ -1531,7 +1557,7 @@ async function loginAsGuest() {
         const d = new Date(lastFile.timestampMs);
         const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
         if (playingNowSpan) {
-          playingNowSpan.innerText = `⚠️ Melebihi rekaman terakhir (Memutar rekaman terakhir: ${timeStr})`;
+          playingNowSpan.innerText = T('Exceeds last recording (playing last recording: {time})', { time: timeStr });
           playingNowSpan.style.color = '#f39c12';
         }
         playFileAtOffset(lastFile.name, 0);
@@ -1559,7 +1585,7 @@ async function loginAsGuest() {
       setRecordingsSource(cam, filename);
       updateSelectedUI(filename, cam);
 
-      playingNowSpan.innerText = `Playing: ${cam} - ${filename}`;
+      playingNowSpan.innerText = T('Playing: {cam} - {file}', { cam, file: filename });
       playingNowSpan.style.color = '#9fd9ff';
       logActivity('PLAYBACK_OPEN', `cam=${cam}, file=${filename}, offset=${Number(offsetSec || 0).toFixed(1)}s`);
 
@@ -1645,7 +1671,7 @@ async function loginAsGuest() {
   }
 
   function openJumpModal() {
-    logActivity('JUMP_MODAL_OPEN', `Membuka dialog Jump to Time cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
+    logActivity('JUMP_MODAL_OPEN', `Opened Jump to Time dialog cam=${activeTimelineCam} date=${selectedNVRDate || '-'}`);
     const modal = document.getElementById('jump-modal');
     if (modal) {
       modal.style.display = 'flex';
@@ -1727,14 +1753,14 @@ async function loginAsGuest() {
     const first = new Date(year, month, 1);
     const startDay = first.getDay();
     const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const monthName = first.toLocaleString(undefined, { month: 'long' });
+    const monthName = first.toLocaleString(window.I18N ? window.I18N.locale() : undefined, { month: 'long' });
     if (titleEl) titleEl.textContent = `${monthName} ${year}`;
 
     gridEl.innerHTML = '';
     ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].forEach((day) => {
       const label = document.createElement('div');
       label.className = 'calendar-day';
-      label.textContent = day;
+      label.textContent = T(day);
       gridEl.appendChild(label);
     });
 
@@ -1764,7 +1790,7 @@ async function loginAsGuest() {
         renderCalendar();
         renderClockNumbers();
         const hint = document.getElementById('jump-hint');
-        if (hint) hint.textContent = 'Select hour.';
+        if (hint) hint.textContent = T('Select hour.');
       };
 
       gridEl.appendChild(cell);
@@ -1839,7 +1865,7 @@ async function loginAsGuest() {
       btn.onclick = () => {
         if (!jumpState.selectedDate) {
           const hint = document.getElementById('jump-hint');
-          if (hint) hint.textContent = 'Select a date first.';
+          if (hint) hint.textContent = T('Select a date first.');
           return;
         }
 
@@ -1848,7 +1874,7 @@ async function loginAsGuest() {
           jumpState.mode = 'minute';
           renderClockNumbers();
           const hint = document.getElementById('jump-hint');
-          if (hint) hint.textContent = 'Select minutes.';
+          if (hint) hint.textContent = T('Select minutes.');
         } else {
           jumpState.minute = Number(value);
           confirmJumpTime();
@@ -1909,7 +1935,7 @@ async function loginAsGuest() {
   function applyTimeInputs() {
     if (!jumpState.selectedDate) {
       const hint = document.getElementById('jump-hint');
-      if (hint) hint.textContent = 'Select a date first.';
+      if (hint) hint.textContent = T('Select a date first.');
       return;
     }
 
@@ -1922,7 +1948,7 @@ async function loginAsGuest() {
 
     if (!Number.isInteger(hour) || hour < 1 || hour > 12 || !Number.isInteger(minute) || minute < 0 || minute > 59 || !Number.isInteger(second) || second < 0 || second > 59) {
       const hint = document.getElementById('jump-hint');
-      if (hint) hint.textContent = 'Use HH 1-12, MM 00-59, SS 00-59.';
+    if (hint) hint.textContent = T('Use HH 1-12, MM 00-59, SS 00-59.');
       return;
     }
 
@@ -1974,7 +2000,7 @@ async function loginAsGuest() {
     updateSelectedUI(filename, cam);
     logActivity('RECORDING_SELECT', `cam=${cam}, file=${filename}`);
 
-    playingNowSpan.innerText = `Ready: ${cam} - ${filename}`;
+    playingNowSpan.innerText = T('Ready: {cam} - {file}', { cam, file: filename });
     playingNowSpan.style.color = '#9fd9ff';
   }
 
@@ -2017,11 +2043,11 @@ async function loginAsGuest() {
         logActivity('JUMP_TIME', `date=${selectedNVRDate} time=${pad2(hour)}:${pad2(jumpState.minute)}:${pad2(jumpState.second || 0)} cam=${closest.cam} file=${closest.filename}`);
       } else {
         const hint = document.getElementById('jump-hint');
-        if (hint) hint.textContent = 'Tidak ada rekaman untuk waktu tersebut.';
+        if (hint) hint.textContent = T('No recording found for that time.');
       }
     } catch (e) {
       const hint = document.getElementById('jump-hint');
-      if (hint) hint.textContent = 'Gagal mencari rekaman untuk waktu tersebut.';
+      if (hint) hint.textContent = T('Failed to search for a recording at that time.');
     }
   }
 
@@ -2052,7 +2078,7 @@ async function loginAsGuest() {
       const data = await res.json().catch(() => ({}));
       if (!checkAuthStatus(res)) return;
       if (!res.ok || data.error) {
-        if (msg) { msg.style.color = 'var(--accent-3)'; msg.textContent = data.error || 'Gagal memicu alarm.'; }
+        if (msg) { msg.style.color = 'var(--accent-3)'; msg.textContent = LM(data.error) || T('Failed to trigger alarm.'); }
         return;
       }
       btn.classList.add('active');
@@ -2066,18 +2092,18 @@ async function loginAsGuest() {
         setTimeout(() => fetchSuperadminLogs(), 300);
       }
     } catch (e) {
-      if (msg) { msg.style.color = 'var(--accent-3)'; msg.textContent = 'Gagal terhubung ke server.'; }
+      if (msg) { msg.style.color = 'var(--accent-3)'; msg.textContent = T('Failed to connect to the server.'); }
     } finally {
       btn.disabled = false;
     }
   }
 
   function toggleAlarm() {
-    triggerAlarmRequest('/api/trigger-alarm', 'alarmToggle', 'ALARM AKTIF!', 'BUNYIKAN ALARM (CH 1)', 'Alarm Channel 1 sedang dibunyikan.');
+    triggerAlarmRequest('/api/trigger-alarm', 'alarmToggle', T('ALARM ON!'), T('TURN ON ALARM (CH 1)'), T('Alarm Channel 1 is sounding.'));
   }
 
   function toggleSirine() {
-    triggerAlarmRequest('/api/trigger-sirine', 'sirineToggle', 'SIRINE AKTIF!', 'BUNYIKAN SIRINE (CH 2)', 'Sirine Channel 2 sedang dibunyikan.');
+    triggerAlarmRequest('/api/trigger-sirine', 'sirineToggle', T('SIREN ON!'), T('TURN ON SIREN (CH 2)'), T('Siren Channel 2 is sounding.'));
   }
 
   function playVideo(id) { document.getElementById(`video-${id}`).play(); }
@@ -2138,11 +2164,11 @@ async function deleteExistingAccount() {
 
     if (!username) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = 'Silakan masukkan Target Username yang ingin dihapus!';
+        msgEl.textContent = T('Enter a target username to delete!');
         return;
     }
 
-    if (!confirm(`Apakah Anda yakin ingin menghapus akun "${username}"?`)) {
+    if (!confirm(T('Are you sure you want to delete account "{username}"?', { username }))) {
         return;
     }
 
@@ -2156,7 +2182,7 @@ async function deleteExistingAccount() {
 
         if (data.success) {
             msgEl.style.color = 'var(--accent-1)';
-            msgEl.textContent = data.message || 'Akun berhasil dihapus!';
+            msgEl.textContent = LM(data.message) || T('Account deleted successfully!');
             // Reset input form setelah berhasil dihapus
             document.getElementById('edit-username').value = '';
             document.getElementById('edit-password').value = '';
@@ -2166,11 +2192,11 @@ async function deleteExistingAccount() {
             if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
         } else {
             msgEl.style.color = 'var(--accent-3)';
-            msgEl.textContent = data.error || 'Gagal menghapus akun.';
+            msgEl.textContent = LM(data.error) || T('Failed to delete account.');
         }
     } catch (e) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = 'Terjadi kesalahan sistem.';
+        msgEl.textContent = T('A system error occurred.');
     }
 }
 
@@ -2191,12 +2217,12 @@ async function updateUsernameSuggestions() {
             tr.style.borderBottom = '1px solid var(--stroke-1)';
 
             const tdName = document.createElement('td');
-            tdName.dataset.label = 'Username';
+            tdName.dataset.label = T('Username');
             tdName.style.cssText = 'padding: 6px 8px; font-weight: bold;';
             tdName.textContent = user.username;
 
             const tdRole = document.createElement('td');
-            tdRole.dataset.label = 'Role';
+            tdRole.dataset.label = T('Role');
             tdRole.style.cssText = 'padding: 6px 8px;';
             const roleSpan = document.createElement('span');
             roleSpan.style.cssText = 'padding: 2px 5px; background: var(--stroke-2); border-radius: 4px; font-size: 10px;';
@@ -2204,19 +2230,19 @@ async function updateUsernameSuggestions() {
             tdRole.appendChild(roleSpan);
 
             const tdActions = document.createElement('td');
-            tdActions.dataset.label = 'Actions';
+            tdActions.dataset.label = T('Actions');
             tdActions.className = 'table-actions-cell';
             tdActions.style.cssText = 'padding: 6px 8px; text-align: center; display: flex; gap: 4px; justify-content: center;';
 
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
-            editBtn.textContent = 'Edit Pwd';
+            editBtn.textContent = T('Edit Pwd');
             editBtn.style.cssText = 'padding: 3px 6px; background: var(--accent-2); color: #000; border: none; border-radius: 4px; font-size: 11px; cursor: pointer; font-weight: bold;';
             editBtn.addEventListener('click', () => actionChangePassword(user.username));
 
             const deleteBtn = document.createElement('button');
             deleteBtn.type = 'button';
-            deleteBtn.textContent = 'Delete';
+            deleteBtn.textContent = T('Delete');
             deleteBtn.style.cssText = 'padding: 3px 6px; background: var(--accent-3); color: #fff; border: none; border-radius: 4px; font-size: 11px; cursor: pointer; font-weight: bold;';
             deleteBtn.addEventListener('click', () => actionDeleteAccount(user.username));
 
@@ -2234,10 +2260,10 @@ async function updateUsernameSuggestions() {
 
 // Aksi Ganti Password Langsung dari Tabel
 async function actionChangePassword(username) {
-    const newPassword = prompt(`Masukkan password baru untuk user "${username}":`);
+    const newPassword = prompt(T('Enter a new password for user "{username}":', { username }));
     if (newPassword === null) return;
     if (newPassword.trim() === "") {
-        alert("Password tidak boleh kosong!");
+        alert(T('Password cannot be empty!'));
         return;
     }
 
@@ -2249,19 +2275,19 @@ async function actionChangePassword(username) {
         });
         const data = await res.json();
         if (data.success) {
-            alert(`Password untuk "${username}" berhasil diubah!`);
+            alert(T('Password for "{username}" changed successfully!', { username }));
             updateUsernameSuggestions();
         } else {
-            alert(data.message || data.error || "Gagal mengubah password.");
+            alert(LM(data.message || data.error) || T('Failed to change password.'));
         }
     } catch (e) {
-        alert("Terjadi kesalahan sistem.");
+        alert(T('A system error occurred.'));
     }
 }
 
 // Aksi Hapus Akun Langsung dari Tabel
 async function actionDeleteAccount(username) {
-    if (!confirm(`Apakah Anda yakin ingin menghapus akun "${username}"?`)) {
+    if (!confirm(T('Are you sure you want to delete account "{username}"?', { username }))) {
         return;
     }
 
@@ -2273,14 +2299,14 @@ async function actionDeleteAccount(username) {
         });
         const data = await res.json();
         if (data.success) {
-            alert("Akun berhasil dihapus.");
+            alert(T('Account deleted successfully!'));
             updateUsernameSuggestions(); // Segarkan tabel secara instan
             if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
         } else {
-            alert(data.error || "Gagal menghapus akun.");
+            alert(LM(data.error) || T('Failed to delete account.'));
         }
     } catch (e) {
-        alert("Terjadi kesalahan sistem.");
+        alert(T('A system error occurred.'));
     }
 }
 
@@ -2293,7 +2319,7 @@ async function actionDeleteAccount(username) {
       if (!checkAuthStatus(response)) return;
       if (!response.ok) return;
       const data = await response.json();
-      storageEls.updated.textContent = `Updated: ${data.updatedAt}`;
+      storageEls.updated.textContent = T('Updated: {time}', { time: data.updatedAt });
       storageEls.bar.style.width = `${data.percentUsed || 0}%`;
       storageEls.filesystem.textContent = data.filesystem || '-';
       storageEls.mount.textContent = data.mountPoint || '-';
@@ -2304,16 +2330,16 @@ async function actionDeleteAccount(username) {
       storageEls.recordings.textContent = formatBytes(data.recordingsBytes);
       storageEls.rate.textContent = formatRate(data.writeRateBps);
       storageEls.eta.textContent = formatEta(data.etaSeconds);
-      if (Array.isArray(data.missingMounts) && data.missingMounts.length > 0) { storageEls.warnings.textContent = `Missing mounts: ${data.missingMounts.join(', ')}`; } else { storageEls.warnings.textContent = ''; }
+      if (Array.isArray(data.missingMounts) && data.missingMounts.length > 0) { storageEls.warnings.textContent = T('Missing mounts: {mounts}', { mounts: data.missingMounts.join(', ') }); } else { storageEls.warnings.textContent = ''; }
       storageEls.disks.innerHTML = '';
       if (Array.isArray(data.disks)) {
         data.disks.forEach((disk) => {
           const diskEl = document.createElement('div');
           diskEl.className = 'storage-disk';
-          const title = disk.label || disk.mountPoint || 'Disk';
-          const status = disk.isMounted === false ? 'Missing' : 'Mounted';
+          const title = disk.label || disk.mountPoint || T('Disk');
+          const status = disk.isMounted === false ? T('Missing') : T('Mounted');
           const recInfo = (disk.isDedicated === false)
-            ? `${formatBytes(disk.recordingsBytes)} (Shared with OS)`
+            ? `${formatBytes(disk.recordingsBytes)} (${T('Shared with OS')})`
             : formatBytes(disk.recordingsBytes);
           const pct = Math.max(0, Math.min(100, Number(disk.percentUsed) || 0));
           diskEl.innerHTML = `
@@ -2321,18 +2347,18 @@ async function actionDeleteAccount(username) {
             <div class="storage-bar" style="height: 6px; margin: 4px 0 8px; background: #0b111b; border: 1px solid var(--stroke-2); border-radius: 999px; overflow: hidden; width: 100%;">
               <div class="storage-bar-fill" style="height: 100%; width: ${pct}%; background: linear-gradient(90deg, #2ecc71, #f1c40f, #e74c3c); transition: width 0.6s ease;"></div>
             </div>
-            <div class="storage-disk-row">Status: <span>${status}</span></div>
-            <div class="storage-disk-row">Source: <span>${escapeHtml(disk.source || '-')}</span></div>
-            <div class="storage-disk-row">FS: <span>${escapeHtml(disk.fsType || '-')}</span></div>
-            <div class="storage-disk-row">Size: <span>${formatBytes(disk.sizeBytes)}</span></div>
-            <div class="storage-disk-row">Used: <span>${formatBytes(disk.usedBytes)} (${pct}%)</span></div>
-            <div class="storage-disk-row">Free: <span>${formatBytes(disk.availBytes)}</span></div>
-            <div class="storage-disk-row">Recordings: <span>${recInfo}</span></div>
+            <div class="storage-disk-row">${escapeHtml(T('Status:'))} <span>${escapeHtml(status)}</span></div>
+            <div class="storage-disk-row">${escapeHtml(T('Source:'))} <span>${escapeHtml(disk.source || '-')}</span></div>
+            <div class="storage-disk-row">${escapeHtml(T('FS:'))} <span>${escapeHtml(disk.fsType || '-')}</span></div>
+            <div class="storage-disk-row">${escapeHtml(T('Size:'))} <span>${formatBytes(disk.sizeBytes)}</span></div>
+            <div class="storage-disk-row">${escapeHtml(T('Used:'))} <span>${formatBytes(disk.usedBytes)} (${pct}%)</span></div>
+            <div class="storage-disk-row">${escapeHtml(T('Free:'))} <span>${formatBytes(disk.availBytes)}</span></div>
+            <div class="storage-disk-row">${escapeHtml(T('Recordings:'))} <span>${recInfo}</span></div>
           `;
           storageEls.disks.appendChild(diskEl);
         });
       }
-    } catch (err) { storageEls.updated.textContent = 'Storage data unavailable'; }
+    } catch (err) { storageEls.updated.textContent = T('Storage data unavailable'); }
   }
 
   // --- AUDIO LIBRARY CONSOLE SCRIPT ---
@@ -2359,7 +2385,7 @@ async function actionDeleteAccount(username) {
         if (selectSirine) selectSirine.innerHTML = '';
 
         if (data.files.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--ink-2); padding: 15px;">Belum ada file audio di library.</td></tr>';
+          tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--ink-2); padding: 15px;">${escapeHtml(T('No audio files in the library yet.'))}</td></tr>`;
           return;
         }
 
@@ -2367,13 +2393,13 @@ async function actionDeleteAccount(username) {
           if (selectAlarm) {
             const opt = document.createElement('option');
             opt.value = file.filename;
-            opt.textContent = file.filename + (file.isDefault ? ' (Default)' : '');
+            opt.textContent = file.filename + (file.isDefault ? ' ' + T('(Default)') : '');
             selectAlarm.appendChild(opt);
           }
           if (selectSirine) {
             const opt = document.createElement('option');
             opt.value = file.filename;
-            opt.textContent = file.filename + (file.isDefault ? ' (Default)' : '');
+            opt.textContent = file.filename + (file.isDefault ? ' ' + T('(Default)') : '');
             selectSirine.appendChild(opt);
           }
 
@@ -2381,23 +2407,23 @@ async function actionDeleteAccount(username) {
           tr.style.borderBottom = '1px solid var(--stroke-1)';
 
           const tdName = document.createElement('td');
-          tdName.dataset.label = 'Filename';
+          tdName.dataset.label = T('Filename');
           tdName.style.cssText = 'padding: 8px 6px; font-weight: bold; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
           tdName.textContent = file.filename;
           if (file.isDefault) {
             const badge = document.createElement('span');
             badge.style.cssText = 'color:var(--accent-1); font-size:10px; margin-left: 5px;';
-            badge.textContent = '(Default)';
+            badge.textContent = T('(Default)');
             tdName.appendChild(badge);
           }
 
           const tdSize = document.createElement('td');
-          tdSize.dataset.label = 'Size';
+          tdSize.dataset.label = T('Size');
           tdSize.style.cssText = 'padding: 8px 6px; color: var(--ink-2);';
           tdSize.textContent = formatBytes(file.size);
 
           const tdChannel = document.createElement('td');
-          tdChannel.dataset.label = 'Channel';
+          tdChannel.dataset.label = T('Channel');
           tdChannel.style.cssText = 'padding: 8px 6px;';
           const selectChannel = document.createElement('select');
           selectChannel.id = `channel-${index}`;
@@ -2405,7 +2431,7 @@ async function actionDeleteAccount(username) {
           [['stereo', 'Stereo (CH 1 + CH 2)'], ['left', 'Left Only (CH 1)'], ['right', 'Right Only (CH 2)']].forEach(([value, label]) => {
             const opt = document.createElement('option');
             opt.value = value;
-            opt.textContent = label;
+            opt.textContent = T(label);
             if (file.defaultChannel === value) opt.selected = true;
             selectChannel.appendChild(opt);
           });
@@ -2413,7 +2439,7 @@ async function actionDeleteAccount(username) {
           tdChannel.appendChild(selectChannel);
 
           const tdActions = document.createElement('td');
-          tdActions.dataset.label = 'Speaker Actions';
+          tdActions.dataset.label = T('Speaker Actions');
           tdActions.className = 'table-actions-cell';
           tdActions.style.cssText = 'padding: 8px 6px; text-align: center; display: flex; gap: 4px; justify-content: center;';
           const addAction = (label, style, handler) => {
@@ -2424,18 +2450,18 @@ async function actionDeleteAccount(username) {
             btn.addEventListener('click', handler);
             tdActions.appendChild(btn);
           };
-          addAction('Download', 'padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => downloadAudioFile(file.filename));
-          addAction('Play', 'padding: 3px 6px; background: var(--accent-1); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => playAudioOnSpeakers(file.filename, `channel-${index}`));
-          addAction('Pause', 'padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => pauseAudioOnSpeakers());
-          addAction('Resume', 'padding: 3px 6px; background: #9bc1ff; color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => resumeAudioOnSpeakers());
-          addAction('Stop', 'padding: 3px 6px; background: var(--accent-3); color: #fff; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => stopAudioOnSpeakers());
+          addAction(T('Download'), 'padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => downloadAudioFile(file.filename));
+          addAction(T('Play'), 'padding: 3px 6px; background: var(--accent-1); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => playAudioOnSpeakers(file.filename, `channel-${index}`));
+          addAction(T('Pause'), 'padding: 3px 6px; background: var(--accent-2); color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => pauseAudioOnSpeakers());
+          addAction(T('Resume'), 'padding: 3px 6px; background: #9bc1ff; color: #000; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => resumeAudioOnSpeakers());
+          addAction(T('Stop'), 'padding: 3px 6px; background: var(--accent-3); color: #fff; font-weight: bold; border-radius: 4px; font-size: 11px; border: none; cursor: pointer;', () => stopAudioOnSpeakers());
 
           const tdDelete = document.createElement('td');
-          tdDelete.dataset.label = 'Delete';
+          tdDelete.dataset.label = T('Delete');
           tdDelete.style.cssText = 'padding: 8px 6px; text-align: center;';
           const deleteBtn = document.createElement('button');
           deleteBtn.type = 'button';
-          deleteBtn.textContent = 'Delete';
+          deleteBtn.textContent = T('Delete');
           deleteBtn.disabled = Boolean(file.isDefault);
           deleteBtn.style.cssText = 'padding: 3px 6px; background: transparent; border: 1px solid var(--accent-3); color: var(--accent-3); border-radius: 4px; font-size: 11px; cursor: pointer;' + (file.isDefault ? ' opacity:0.3; cursor:not-allowed;' : '');
           deleteBtn.addEventListener('click', () => deleteAudioFile(file.filename));
@@ -2460,7 +2486,7 @@ async function actionDeleteAccount(username) {
       }
     } catch (e) {
       console.error("Gagal memuat audio library:", e);
-      tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: red; padding: 15px;">Gagal memuat library dari server.</td></tr>';
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: red; padding: 15px;">${escapeHtml(T('Failed to load the audio library from the server.'))}</td></tr>`;
     }
   }
 
@@ -2520,7 +2546,7 @@ async function actionDeleteAccount(username) {
     formData.append('audioFile', file);
 
     msgEl.style.color = '#fff';
-    msgEl.textContent = 'Mengunggah file audio...';
+    msgEl.textContent = T('Uploading audio file...');
     if (btn) btn.disabled = true;
 
     try {
@@ -2531,17 +2557,17 @@ async function actionDeleteAccount(username) {
       const data = await res.json();
       if (data.success) {
         msgEl.style.color = '#2ecc71';
-        msgEl.textContent = data.message;
+        msgEl.textContent = LM(data.message);
         fileInput.value = ''; // Clear file input
         fetchAudioLibrary();
         if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
       } else {
         msgEl.style.color = '#e74c3c';
-        msgEl.textContent = data.error || 'Gagal mengunggah file.';
+        msgEl.textContent = LM(data.error) || T('Failed to upload file.');
       }
     } catch (e) {
       msgEl.style.color = '#e74c3c';
-      msgEl.textContent = 'Terjadi kesalahan saat mengunggah.';
+      msgEl.textContent = T('An error occurred while uploading.');
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -2552,7 +2578,7 @@ async function actionDeleteAccount(username) {
     const msgEl = document.getElementById('audio-console-msg');
     if (msgEl) {
       msgEl.style.color = 'var(--accent-1)';
-      msgEl.textContent = `Broadcasting "${filename}" (${channel.toUpperCase()})...`;
+      msgEl.textContent = T('Broadcasting "{filename}" ({channel})...', { filename, channel: channel.toUpperCase() });
     }
     try {
       const res = await fetch('/api/audio/play', {
@@ -2565,12 +2591,12 @@ async function actionDeleteAccount(username) {
         if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
       } else if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = data.error || 'Gagal memulai broadcast.';
+        msgEl.textContent = LM(data.error) || T('Failed to start broadcast.');
       }
     } catch (e) {
       if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = 'Koneksi error ke audio server.';
+        msgEl.textContent = T('Connection error to audio server.');
       }
     }
   }
@@ -2584,14 +2610,14 @@ async function actionDeleteAccount(username) {
         if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
         if (msgEl) {
           msgEl.style.color = 'var(--accent-2)';
-          msgEl.textContent = 'Broadcast di-pause.';
+          msgEl.textContent = T('Broadcast paused.');
         }
       } else if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = data.error || 'Gagal mem-pause broadcast.';
+        msgEl.textContent = LM(data.error) || T('Failed to pause broadcast.');
       }
     } catch (e) {
-      if (msgEl) msgEl.textContent = 'Koneksi error.';
+      if (msgEl) msgEl.textContent = T('Connection error.');
     }
   }
 
@@ -2604,14 +2630,14 @@ async function actionDeleteAccount(username) {
         if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
         if (msgEl) {
           msgEl.style.color = 'var(--accent-1)';
-          msgEl.textContent = 'Melanjutkan broadcast...';
+          msgEl.textContent = T('Resuming broadcast...');
         }
       } else if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = data.error || 'Gagal melanjutkan broadcast.';
+        msgEl.textContent = LM(data.error) || T('Failed to resume broadcast.');
       }
     } catch (e) {
-      if (msgEl) msgEl.textContent = 'Koneksi error.';
+      if (msgEl) msgEl.textContent = T('Connection error.');
     }
   }
 
@@ -2624,14 +2650,14 @@ async function actionDeleteAccount(username) {
         if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
         if (msgEl) {
           msgEl.style.color = 'var(--ink-2)';
-          msgEl.textContent = 'Broadcast dihentikan.';
+          msgEl.textContent = T('Broadcast stopped.');
         }
       } else if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = data.error || 'Gagal menghentikan broadcast.';
+        msgEl.textContent = LM(data.error) || T('Failed to stop broadcast.');
       }
     } catch (e) {
-      if (msgEl) msgEl.textContent = 'Koneksi error.';
+      if (msgEl) msgEl.textContent = T('Connection error.');
     }
   }
 
@@ -2640,7 +2666,7 @@ async function actionDeleteAccount(username) {
       const res = await fetch(`/api/audio/download/${encodeURIComponent(filename)}`);
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || 'Gagal mengunduh file.');
+        throw new Error(LM(data.error) || T('Failed to download file.'));
       }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -2655,13 +2681,13 @@ async function actionDeleteAccount(username) {
       const msgEl = document.getElementById('audio-console-msg');
       if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = e.message || 'Gagal mengunduh file.';
+        msgEl.textContent = e.message || T('Failed to download file.');
       }
     }
   }
 
   async function deleteAudioFile(filename) {
-    if (!confirm(`Apakah Anda yakin ingin menghapus file audio "${filename}"?`)) {
+    if (!confirm(T('Are you sure you want to delete audio file "{filename}"?', { filename }))) {
       return;
     }
     const msgEl = document.getElementById('audio-console-msg');
@@ -2671,16 +2697,16 @@ async function actionDeleteAccount(username) {
       if (data.success) {
         if (msgEl) {
           msgEl.style.color = 'var(--accent-1)';
-          msgEl.textContent = data.message || 'File berhasil dihapus.';
+          msgEl.textContent = LM(data.message) || T('File deleted successfully.');
         }
         fetchAudioLibrary();
         if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
       } else if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = data.error || 'Gagal menghapus file.';
+        msgEl.textContent = LM(data.error) || T('Failed to delete file.');
       }
     } catch (e) {
-      if (msgEl) msgEl.textContent = 'Koneksi error.';
+      if (msgEl) msgEl.textContent = T('Connection error.');
     }
   }
 
@@ -2697,16 +2723,16 @@ async function actionDeleteAccount(username) {
         if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
         if (msgEl) {
           msgEl.style.color = 'var(--accent-1)';
-          msgEl.textContent = `Channel default untuk "${filename}" diubah ke ${channel.toUpperCase()}.`;
+          msgEl.textContent = T('Default channel for "{filename}" changed to {channel}.', { filename, channel: channel.toUpperCase() });
         }
       } else if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = data.error || 'Gagal mengubah channel default.';
+        msgEl.textContent = LM(data.error) || T('Failed to change default channel.');
       }
     } catch (e) {
       if (msgEl) {
         msgEl.style.color = 'var(--accent-3)';
-        msgEl.textContent = 'Koneksi error ke server.';
+        msgEl.textContent = T('Failed to connect to the server.');
       }
     }
   }
@@ -2857,7 +2883,7 @@ async function actionDeleteAccount(username) {
     window.scrollTo(0, 0);
 
     activeView = view;
-    logActivity('VIEW_OPEN', `Membuka tab ${view}`);
+    logActivity('VIEW_OPEN', `Opened tab ${view}`);
     if (options.updateHash !== false) {
       try { history.replaceState(null, '', `#${view}`); } catch (e) { location.hash = view; }
     }
@@ -2890,7 +2916,10 @@ async function actionDeleteAccount(username) {
     if (mainContent) mainContent.hidden = false;
 
     const badge = document.getElementById('user-badge');
-    if (badge) badge.textContent = String(role || '').toUpperCase();
+    if (badge) {
+      const roleLabels = { guest: T('Guest'), admin: T('Admin'), superadmin: 'SUPERADMIN' };
+      badge.textContent = roleLabels[role] || String(role || '').toUpperCase();
+    }
 
     document.querySelectorAll('.nav-item[data-view]').forEach(link => {
       const allowed = (link.dataset.roles || '').split(',').map(s => s.trim()).includes(role);
@@ -3006,7 +3035,7 @@ async function actionDeleteAccount(username) {
     if (!tbody) return;
 
     if (!Array.isArray(cachedUserLogs) || cachedUserLogs.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--ink-2); padding:14px;">Belum ada log aktivitas yang cocok.</td></tr>';
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--ink-2); padding:14px;">${escapeHtml(T('No matching activity logs.'))}</td></tr>`;
       return;
     }
 
@@ -3027,16 +3056,16 @@ async function actionDeleteAccount(username) {
     const rowsHtml = sortedLogs.map(log => {
       const badgeClass = getActivityBadgeClass(log.action);
       const metaParts = [];
-      if (log.ip) metaParts.push('IP: ' + log.ip);
+      if (log.ip) metaParts.push(T('IP: {ip}', { ip: log.ip }));
       if (log.path) metaParts.push((log.method ? log.method + ' ' : '') + log.path);
       const metaHtml = metaParts.length ? `<div class="log-meta"${log.userAgent ? ` title="${escapeHtml(log.userAgent)}"` : ''}>${escapeHtml(metaParts.join(' | '))}</div>` : '';
       return `
         <tr>
-          <td data-label="Timestamp" style="color:var(--ink-2)" title="${escapeHtml(log.timestampIso || log.timestamp || '')}">${escapeHtml(log.timestamp || '-')}</td>
-          <td data-label="Username" style="font-weight:600; color:var(--ink-1)">${escapeHtml(log.username || '-')}</td>
-          <td data-label="Role"><span style="color:var(--accent-1-dark)">${escapeHtml(log.role || '-')}</span></td>
-          <td data-label="Action"><span class="${badgeClass}">${escapeHtml(log.action || '-')}</span></td>
-          <td data-label="Detail"><div class="log-detail-text">${escapeHtml(log.detail || '-')}</div>${metaHtml}</td>
+          <td data-label="${escapeHtml(T('Timestamp'))}" style="color:var(--ink-2)" title="${escapeHtml(log.timestampIso || log.timestamp || '')}">${escapeHtml(log.timestamp || '-')}</td>
+          <td data-label="${escapeHtml(T('Username'))}" style="font-weight:600; color:var(--ink-1)">${escapeHtml(log.username || '-')}</td>
+          <td data-label="${escapeHtml(T('Role'))}"><span style="color:var(--accent-1-dark)">${escapeHtml(log.role || '-')}</span></td>
+          <td data-label="${escapeHtml(T('Action'))}"><span class="${badgeClass}">${escapeHtml(log.action || '-')}</span></td>
+          <td data-label="${escapeHtml(T('Detail'))}"><div class="log-detail-text">${escapeHtml(LM(log.detail || '-'))}</div>${metaHtml}</td>
         </tr>
       `;
     }).join('');
@@ -3071,10 +3100,10 @@ async function actionDeleteAccount(username) {
     const limit = 300;
     const offset = mode === 'append' ? cachedUserLogs.length : 0;
     if (mode === 'append' && !userLogsHasMore) { userLogsLoading = false; return; }
-    if (countEl && mode !== 'append') countEl.textContent = 'Memuat riwayat aktivitas...';
+    if (countEl && mode !== 'append') countEl.textContent = T('Loading activity history...');
     if (loadMoreBtn) {
       loadMoreBtn.disabled = true;
-      if (mode === 'append') loadMoreBtn.textContent = 'Memuat...';
+      if (mode === 'append') loadMoreBtn.textContent = T('Loading...');
     }
     try {
       const params = new URLSearchParams({ limit: String(limit), offset: String(offset), q, action: actionGroup });
@@ -3082,7 +3111,7 @@ async function actionDeleteAccount(username) {
       if (!checkAuthStatus(res)) return;
       const data = await res.json();
       if (!data.success || !Array.isArray(data.logs)) {
-        if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:red;">Gagal memuat log data.</td></tr>';
+        if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:red;">${escapeHtml(T('Failed to load log data.'))}</td></tr>`;
         return;
       }
       const incoming = data.logs;
@@ -3104,23 +3133,28 @@ async function actionDeleteAccount(username) {
       userLogsTotal = Number(data.total) || cachedUserLogs.length;
       userLogsHasMore = cachedUserLogs.length < userLogsTotal;
       if (countEl) {
-        const filterNote = (q || actionGroup !== 'all') ? ' (terfilter)' : '';
-        countEl.textContent = `Menampilkan ${cachedUserLogs.length.toLocaleString('id-ID')} dari ${userLogsTotal.toLocaleString('id-ID')} aktivitas${filterNote}. Seluruh riwayat disimpan permanen.`;
+        const filterNote = (q || actionGroup !== 'all') ? T(' (filtered)') : '';
+        const locale = window.I18N ? window.I18N.locale() : undefined;
+        countEl.textContent = T('Showing {shown} of {total} activities{filtered}. Full history is preserved permanently.', {
+          shown: cachedUserLogs.length.toLocaleString(locale),
+          total: userLogsTotal.toLocaleString(locale),
+          filtered: filterNote
+        });
       }
       if (loadMoreBtn) {
         loadMoreBtn.style.display = userLogsHasMore ? 'inline-flex' : 'none';
-        loadMoreBtn.textContent = 'Muat lebih banyak riwayat';
+        loadMoreBtn.textContent = T('Load more history');
         loadMoreBtn.disabled = false;
       }
       updateLogSortHeaders();
       renderUserLogsTable();
     } catch (err) {
-      if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:red;">Koneksi error.</td></tr>';
+      if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:red;">${escapeHtml(T('Connection error.'))}</td></tr>`;
     } finally {
       userLogsLoading = false;
       if (loadMoreBtn) {
         loadMoreBtn.disabled = false;
-        if (loadMoreBtn.textContent === 'Memuat...') loadMoreBtn.textContent = 'Muat lebih banyak riwayat';
+        if (loadMoreBtn.textContent === T('Loading...')) loadMoreBtn.textContent = T('Load more history');
       }
     }
   }
@@ -3160,11 +3194,11 @@ async function actionDeleteAccount(username) {
             
         } else {
             msgEl.style.color = '#e74c3c';
-            msgEl.innerText = data.message;
+            msgEl.innerText = LM(data.message) || T('Failed to create account.');
         }
     } catch (err) {
         msgEl.style.color = '#e74c3c';
-        msgEl.innerText = 'Gagal terhubung ke server.';
+        msgEl.innerText = T('Failed to connect to the server.');
     }
 }
 
@@ -3193,18 +3227,18 @@ async function actionDeleteAccount(username) {
           const data = await res.json();
           if (data.success) {
               msgEl.style.color = '#2ecc71';
-              msgEl.innerText = data.message;
+              msgEl.innerText = LM(data.message);
               userEl.value = '';
               passEl.value = '';
               roleEl.value = '';
               if (typeof fetchSuperadminLogs === 'function') fetchSuperadminLogs();
           } else {
               msgEl.style.color = '#e74c3c';
-              msgEl.innerText = data.message;
+              msgEl.innerText = LM(data.message) || T('Failed to modify account.');
           }
       } catch (err) {
           msgEl.style.color = '#e74c3c';
-          msgEl.innerText = 'Gagal terhubung ke server.';
+          msgEl.innerText = T('Failed to connect to the server.');
       }
   }
 
@@ -3467,7 +3501,7 @@ async function actionDeleteAccount(username) {
       lastPlaybackLogTime = now;
       logActivity('PLAYBACK_RESUME', `cam=${selectedRecording.cam}, file=${selectedRecording.name}, at=${Number(historyPlayer.currentTime || 0).toFixed(1)}s`);
     }
-    if (selectedRecording) { playingNowSpan.innerText = `Playing: ${selectedRecording.cam} - ${selectedRecording.name}`; playingNowSpan.style.color = '#3498db'; }
+    if (selectedRecording) { playingNowSpan.innerText = T('Playing: {cam} - {file}', { cam: selectedRecording.cam, file: selectedRecording.name }); playingNowSpan.style.color = '#3498db'; }
     preloadNextMinute();
   });
   historyPlayer.addEventListener('pause', () => {
@@ -3524,31 +3558,31 @@ async function actionDeleteAccount(username) {
     fetch(historyPlayer.src, { method: 'HEAD' })
       .then(res => {
         if (res.status === 401) {
-          triggerSessionExpired('Sesi Anda telah berakhir. Silakan login kembali untuk memutar rekaman.');
+          triggerSessionExpired(T('Your session has expired. Please log in again to play recordings.'));
           return;
         }
         if (res.status === 403) {
           if (selectedRecording) {
-            playingNowSpan.innerText = `Akses rekaman ditolak untuk peran saat ini`;
+            playingNowSpan.innerText = T('Access denied for the current role');
             playingNowSpan.style.color = '#ff6b6b';
           }
           return;
         }
         if (res.status === 425) {
           if (selectedRecording) {
-            playingNowSpan.innerText = `⏳ Rekaman ${selectedRecording.name} sedang berlangsung (belum selesai ditulis)`;
+            playingNowSpan.innerText = T('Recording {file} is still being written', { file: selectedRecording.name });
             playingNowSpan.style.color = '#f1c40f';
           }
           return;
         }
         if (selectedRecording) {
-          playingNowSpan.innerText = `⚠️ Rekaman ${selectedRecording.name} tidak dapat diputar (terpotong saat kamera offline)`;
+          playingNowSpan.innerText = T('Recording {file} cannot be played (truncated while camera was offline)', { file: selectedRecording.name });
           playingNowSpan.style.color = '#ff6b6b';
         }
       })
       .catch(() => {
         if (selectedRecording) {
-          playingNowSpan.innerText = `⚠️ Rekaman ${selectedRecording.name} tidak dapat diputar (terpotong saat kamera offline)`;
+          playingNowSpan.innerText = T('Recording {file} cannot be played (truncated while camera was offline)', { file: selectedRecording.name });
           playingNowSpan.style.color = '#ff6b6b';
         }
       });
@@ -3570,12 +3604,12 @@ async function actionDeleteAccount(username) {
           if (errEl) errEl.style.display = 'none';
           applyPermissions(data.role);
       } else if (errEl) {
-          errEl.innerText = data.message || 'Login gagal.';
+          errEl.innerText = LM(data.message) || T('Login failed.');
           errEl.style.display = 'block';
       }
     } catch (e) {
       if (errEl) {
-        errEl.innerText = 'Terjadi kesalahan jaringan.';
+        errEl.innerText = T('A network error occurred.');
         errEl.style.display = 'block';
       }
     }
@@ -3614,22 +3648,23 @@ async function actionDeleteAccount(username) {
           if (!checkAuthStatus(res)) return;
           const data = await res.json();
           if (data.success) {
-              let logs = data.logs || 'No logs available.';
+              let logs = data.logs || T('No logs available.');
               if (parseInt(limit) > 5000) {
-                  logs = `[INFO: Tampilan layar dibatasi maks. 5.000 baris agar browser Anda tidak lag/freeze. Gunakan tombol 'Export Log' di sebelah kanan untuk mengunduh versi lengkap ${parseInt(limit).toLocaleString()} baris!]\n\n` + logs;
+                  const limitText = parseInt(limit).toLocaleString(window.I18N ? window.I18N.locale() : undefined);
+                  logs = '[' + T('Log display is capped at 5,000 lines to keep the browser responsive. Use the Export Log button to download the full {limit} line version.', { limit: limitText }) + ']\n\n' + logs;
               }
               contentEl.textContent = logs;
               contentEl.scrollTop = contentEl.scrollHeight;
           } else {
-              contentEl.textContent = `Error loading logs: ${data.error || 'Unknown error'}`;
+              contentEl.textContent = T('Error loading logs: {message}', { message: LM(data.error || 'Unknown error') });
           }
       } catch (err) {
-          contentEl.textContent = 'Failed to connect to log server.';
+          contentEl.textContent = T('Failed to connect to log server.');
       }
   }
 
   function downloadCurrentLog() {
-      logActivity('EXPORT_LOG_CLICK', 'Menekan tombol Export Log');
+      logActivity('EXPORT_LOG_CLICK', 'Clicked Export Log button');
       const sourceSelect = document.getElementById('logSourceSelect');
       const limitSelect = document.getElementById('logLimitSelect');
       if (!sourceSelect || !limitSelect) return;
@@ -3651,7 +3686,7 @@ async function actionDeleteAccount(username) {
           checkbox.checked = forceState;
       }
       if (forceState === undefined) {
-          logActivity('SYSTEM_LOG_AUTO_REFRESH', shouldEnable ? 'Auto-refresh log diaktifkan (5s)' : 'Auto-refresh log dinonaktifkan');
+          logActivity('SYSTEM_LOG_AUTO_REFRESH', shouldEnable ? 'System log auto-refresh enabled (5s)' : 'System log auto-refresh disabled');
       }
 
       if (logsIntervalId) {
@@ -3670,7 +3705,7 @@ async function actionDeleteAccount(username) {
   async function fetchStorageCleanupLogs(manual = false) {
       const el = document.getElementById('storage-cleanup-log-container');
       if (!el) return;
-      if (manual) logActivity('STORAGE_CLEANUP_REFRESH', 'Refresh log auto-cleanup storage');
+      if (manual) logActivity('STORAGE_CLEANUP_REFRESH', 'Refreshed storage auto-cleanup logs');
       try {
           const res = await fetch('/api/cleanup-log');
           if (!checkAuthStatus(res)) return;
@@ -3678,7 +3713,7 @@ async function actionDeleteAccount(username) {
           if (data.success) {
               const logsText = data.logs || '';
               if (!logsText.trim()) {
-                  el.innerHTML = '<div style="color: var(--ink-2); text-align: center; padding: 20px 0; font-style: italic;">Belum ada aktivitas pembersihan.</div>';
+                  el.innerHTML = `<div style="color: var(--ink-2); text-align: center; padding: 20px 0; font-style: italic;">${escapeHtml(T('No cleanup activity yet.'))}</div>`;
                   return;
               }
               
@@ -3702,7 +3737,7 @@ async function actionDeleteAccount(username) {
                       let iconSvg = "";
                       
                       if (message.includes("Storage Alert")) {
-                          typeLabel = "STORAGE ALERT";
+                          typeLabel = T("STORAGE ALERT");
                           typeColor = "#e53935";
                           borderColor = "rgba(255, 85, 85, 0.25)";
                           bgColor = "rgba(255, 85, 85, 0.05)";
@@ -3714,7 +3749,7 @@ async function actionDeleteAccount(username) {
                               </svg>
                           `;
                       } else if (message.includes("Deleted old recording")) {
-                          typeLabel = "CLEANUP";
+                          typeLabel = T("CLEANUP");
                           typeColor = "#1976d2";
                           borderColor = "rgba(96, 165, 250, 0.2)";
                           bgColor = "rgba(96, 165, 250, 0.03)";
@@ -3727,7 +3762,7 @@ async function actionDeleteAccount(username) {
                               </svg>
                           `;
                       } else if (message.includes("Auto-cleanup complete") || message.includes("cleanup complete")) {
-                          typeLabel = "CLEANUP COMPLETE";
+                          typeLabel = T("CLEANUP COMPLETE");
                           typeColor = "#2e7d32";
                           borderColor = "rgba(80, 250, 123, 0.25)";
                           bgColor = "rgba(80, 250, 123, 0.05)";
@@ -3738,7 +3773,7 @@ async function actionDeleteAccount(username) {
                               </svg>
                           `;
                       } else {
-                          typeLabel = "SYSTEM INFO";
+                          typeLabel = T("SYSTEM INFO");
                           typeColor = "#6a5acd";
                           borderColor = "rgba(189, 147, 249, 0.2)";
                           bgColor = "rgba(189, 147, 249, 0.03)";
@@ -3798,7 +3833,7 @@ async function actionDeleteAccount(username) {
   }
 
   async function executeLogout() {
-      logActivity('LOGOUT_CLICK', 'Menekan tombol logout');
+      logActivity('LOGOUT_CLICK', 'Clicked logout button');
       const res = await fetch('/api/logout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' }
@@ -3807,9 +3842,105 @@ async function actionDeleteAccount(username) {
       if (data.success) {
           window.location.reload(); 
       } else {
-          alert('Gagal melakukan logout, silakan coba lagi.');
+          alert(T('Failed to log out, please try again.'));
       }
   }
+
+  function refreshDynamicLanguageTexts() {
+    if (typeof updateThemeButtons === 'function') {
+      updateThemeButtons(document.documentElement.getAttribute('data-theme') || 'light');
+    }
+    Object.keys(camStatusState).forEach(id => {
+      const st = camStatusState[id];
+      const el = document.getElementById(`cam-status-${id}`);
+      if (st && el) el.textContent = T(st.textKey);
+    });
+    const fsActive = document.fullscreenElement || document.webkitFullscreenElement || null;
+    document.querySelectorAll('.cam-fs-btn').forEach(btn => {
+      const cell = btn.closest ? btn.closest('.cam-cell') : null;
+      btn.setAttribute('aria-label', T('Camera fullscreen'));
+      btn.setAttribute('title', fsActive && cell === fsActive ? T('Exit fullscreen (ESC)') : T('Fullscreen (ESC to exit)'));
+    });
+    const alarmBtn = document.getElementById('alarmToggle');
+    if (alarmBtn && !alarmBtn.classList.contains('active')) alarmBtn.innerText = T('TURN ON ALARM (CH 1)');
+    const sirineBtn = document.getElementById('sirineToggle');
+    if (sirineBtn && !sirineBtn.classList.contains('active')) sirineBtn.innerText = T('TURN ON SIREN (CH 2)');
+    const roleBadge = document.getElementById('user-badge');
+    if (roleBadge && currentUserRole) {
+      const roleLabels = { guest: T('Guest'), admin: T('Admin'), superadmin: 'SUPERADMIN' };
+      roleBadge.textContent = roleLabels[currentUserRole] || String(currentUserRole).toUpperCase();
+    }
+    if (!currentUserRole) return;
+
+    if (activeView === 'playback') {
+      const sidebar = document.getElementById('playback-filters');
+      if (sidebar) setPlaybackFiltersCollapsed(sidebar.classList.contains('collapsed'));
+      const labelPlaceholder = document.querySelector('#pbLabelSelect option[value=""]');
+      if (labelPlaceholder) labelPlaceholder.textContent = T('Add detection object...');
+      renderPlaybackLabelChips();
+      renderActivePlaybackFilters();
+      renderPlaybackList();
+      const totalEl = document.getElementById('playback-total-count');
+      if (totalEl) {
+        let text = T('{n} recordings', { n: playbackTotal.toLocaleString(window.I18N ? window.I18N.locale() : undefined) });
+        if (lastPlaybackIndexStatus && lastPlaybackIndexStatus.building) text += T(' (index updating...)');
+        totalEl.textContent = text;
+      }
+      const pageInfo = document.getElementById('pbPageInfo');
+      if (pageInfo) pageInfo.textContent = T('Page {page} / {pages}', { page: playbackPage, pages: playbackTotalPages });
+      const camError = document.getElementById('pbCameraError');
+      if (camError && !camError.hidden) {
+        const draft = readPlaybackFilterDraft();
+        if (draft.error) camError.textContent = T(draft.error);
+      }
+      drawNVRTimeline();
+      if (selectedRecording && playingNowSpan) {
+        if (historyPlayer && !historyPlayer.paused && !historyPlayer.ended) {
+          playingNowSpan.innerText = T('Playing: {cam} - {file}', { cam: selectedRecording.cam, file: selectedRecording.name });
+        } else {
+          playingNowSpan.innerText = T('Ready: {cam} - {file}', { cam: selectedRecording.cam, file: selectedRecording.name });
+        }
+      } else if (playingNowSpan) {
+        playingNowSpan.innerText = T('Select a recording to play');
+      }
+    } else if (activeView === 'activity-logs') {
+      const countEl = document.getElementById('activity-log-count');
+      const searchEl = document.getElementById('log-search-input');
+      const filterEl = document.getElementById('log-action-filter');
+      if (countEl) {
+        const filtered = (searchEl && searchEl.value.trim()) || (filterEl && filterEl.value !== 'all');
+        const filterNote = filtered ? T(' (filtered)') : '';
+        const locale = window.I18N ? window.I18N.locale() : undefined;
+        countEl.textContent = T('Showing {shown} of {total} activities{filtered}. Full history is preserved permanently.', {
+          shown: cachedUserLogs.length.toLocaleString(locale),
+          total: userLogsTotal.toLocaleString(locale),
+          filtered: filterNote
+        });
+      }
+      const moreBtn = document.getElementById('log-load-more-btn');
+      if (moreBtn) moreBtn.textContent = T('Load more history');
+      updateLogSortHeaders();
+      renderUserLogsTable();
+    } else if (activeView === 'users') {
+      updateUsernameSuggestions();
+    } else if (activeView === 'audio') {
+      fetchAudioLibrary();
+      fetchAudioConfig();
+    } else if (activeView === 'storage') {
+      fetchStorageStats();
+      if (currentUserRole === 'superadmin') fetchStorageCleanupLogs();
+    } else if (activeView === 'system-logs') {
+      fetchSystemLogs();
+    }
+  }
+  window.addEventListener('languagechange', () => {});
+  window.addEventListener('sispala:languagechange', (event) => {
+    const detail = event && event.detail || {};
+    if (detail.changed && currentUserRole) {
+      logActivity('LANGUAGE_CHANGE', `UI language changed to ${detail.language || (window.I18N ? window.I18N.getLanguage() : '-')}`);
+    }
+    refreshDynamicLanguageTexts();
+  });
 
   window.addEventListener('DOMContentLoaded', async () => {
       try {
