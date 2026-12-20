@@ -4,8 +4,9 @@ const http = require('http').createServer(app);
 const io = require('socket.io')(http);
 const fs = require('fs');
 const path = require('path');
-const { exec } = require('child_process');
+const { exec, execFile, spawn } = require('child_process');
 const net = require('net');
+const crypto = require('crypto');
 
 // Load environment variables from .env file manually
 const dotenvPath = path.join(__dirname, '.env');
@@ -29,39 +30,105 @@ if (fs.existsSync(dotenvPath)) {
 const session = require('express-session');
 const bodyParser = require('body-parser');
 
+const SESSION_MAX_AGE_MS = 30 * 60 * 1000;
+
 const Store = session.Store;
 class FileSessionStore extends Store {
     constructor(options = {}) {
         super(options);
         this.dir = options.dir || path.join(__dirname, 'sessions');
+        this.cache = new Map();
         if (!fs.existsSync(this.dir)) {
             fs.mkdirSync(this.dir, { recursive: true });
         }
+        // Remove abandoned session files so the store cannot grow without bound.
+        this.cleanupTimer = setInterval(() => this.cleanupStale(), 10 * 60 * 1000);
+        if (this.cleanupTimer.unref) this.cleanupTimer.unref();
+        this.cleanupStale();
+    }
+    sessionPath(sid) {
+        if (!sid || !/^[A-Za-z0-9_-]+$/.test(sid)) return null;
+        return path.join(this.dir, `${sid}.json`);
+    }
+    isExpired(sessionData) {
+        const expires = sessionData && sessionData.cookie && sessionData.cookie.expires;
+        return Boolean(expires && new Date(expires).getTime() < Date.now());
+    }
+    cleanupStale() {
+        const maxAgeMs = (this.cookie && this.cookie.maxAge) || SESSION_MAX_AGE_MS;
+        const cutoff = Date.now() - Math.max(maxAgeMs, 60 * 60 * 1000);
+        for (const [sid, entry] of this.cache) {
+            if (this.isExpired(entry.session)) this.cache.delete(sid);
+        }
+        fs.readdir(this.dir, (err, files) => {
+            if (err) return;
+            for (const file of files) {
+                if (!file.endsWith('.json') && !file.endsWith('.tmp')) continue;
+                const filePath = path.join(this.dir, file);
+                fs.stat(filePath, (statErr, stat) => {
+                    if (statErr) return;
+                    if (stat.mtimeMs < cutoff) {
+                        fs.unlink(filePath, () => {});
+                    }
+                });
+            }
+        });
     }
     get(sid, cb) {
-        const filePath = path.join(this.dir, `${sid}.json`);
+        const filePath = this.sessionPath(sid);
+        if (!filePath) return cb(null, null);
+        const cached = this.cache.get(sid);
+        if (cached) {
+            if (this.isExpired(cached.session)) {
+                this.cache.delete(sid);
+                fs.unlink(filePath, () => {});
+                return cb(null, null);
+            }
+            return cb(null, cached.session);
+        }
         fs.readFile(filePath, 'utf8', (err, data) => {
             if (err) {
                 if (err.code === 'ENOENT') return cb(null, null);
                 return cb(err);
             }
             try {
-                cb(null, JSON.parse(data));
+                this.cache.set(sid, { session: JSON.parse(data) });
+                const parsed = this.cache.get(sid).session;
+                if (this.isExpired(parsed)) {
+                    this.cache.delete(sid);
+                    fs.unlink(filePath, () => {});
+                    return cb(null, null);
+                }
+                cb(null, parsed);
             } catch (parseErr) {
                 // Delete corrupted/empty session file to heal the store gracefully
+                this.cache.delete(sid);
                 fs.unlink(filePath, () => {});
                 cb(null, null);
             }
         });
     }
     set(sid, sessionData, cb) {
-        const filePath = path.join(this.dir, `${sid}.json`);
-        fs.writeFile(filePath, JSON.stringify(sessionData), (err) => {
-            if (cb) cb(err || null);
+        const filePath = this.sessionPath(sid);
+        if (!filePath) return cb && cb(new Error('Invalid session id'));
+        this.cache.set(sid, { session: sessionData });
+        const tmpPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        fs.writeFile(tmpPath, JSON.stringify(sessionData), (err) => {
+            if (err) {
+                fs.unlink(tmpPath, () => {});
+                if (cb) cb(err);
+                return;
+            }
+            fs.rename(tmpPath, filePath, (renameErr) => {
+                if (renameErr) fs.unlink(tmpPath, () => {});
+                if (cb) cb(renameErr || null);
+            });
         });
     }
     destroy(sid, cb) {
-        const filePath = path.join(this.dir, `${sid}.json`);
+        const filePath = this.sessionPath(sid);
+        this.cache.delete(sid);
+        if (!filePath) return cb && cb(null);
         fs.unlink(filePath, (err) => {
             if (err && err.code !== 'ENOENT') return cb && cb(err);
             if (cb) cb(null);
@@ -69,7 +136,7 @@ class FileSessionStore extends Store {
     }
 }
 
-app.set('trust proxy', 1);
+app.set('trust proxy', 'loopback');
 
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
@@ -80,9 +147,11 @@ app.use(session({
     resave: false,
     saveUninitialized: false,
     rolling: true,
-    cookie: { 
+    cookie: {
+        httpOnly: true,
+        sameSite: 'lax',
         secure: 'auto',
-        maxAge: 30 * 60 * 1000 // Sesi dibatasi aktif selama 30 menit tanpa aktivitas
+        maxAge: SESSION_MAX_AGE_MS // Sesi dibatasi aktif selama 30 menit tanpa aktivitas
     }
 }));
 
@@ -93,10 +162,10 @@ const USERS_FILE = path.join(__dirname, 'users.json');
 function readUsers() {
     if (!fs.existsSync(USERS_FILE)) {
         const defaultUsers = [
-            { 
-                username: process.env.DEFAULT_ADMIN_USER || 'admin', 
-                password: process.env.DEFAULT_ADMIN_PASSWORD || 'admin_password_change_me', 
-                role: 'superadmin' 
+            {
+                username: process.env.DEFAULT_ADMIN_USER || 'admin',
+                password: process.env.DEFAULT_ADMIN_PASSWORD || 'admin_password_change_me',
+                role: 'superadmin'
             }
         ];
         fs.writeFileSync(USERS_FILE, JSON.stringify(defaultUsers, null, 2));
@@ -109,19 +178,70 @@ function readUsers() {
     }
 }
 
-// Letakkan di bagian atas server.js, setelah fungsi readUsers() bawaan Anda
-function encryptPassword(password) {
-    return Buffer.from(password).toString('base64');
+// Password hashes use Node's built-in scrypt. Legacy Base64/plain values are
+// accepted only to migrate existing accounts on successful login.
+function hashPassword(password) {
+    const salt = crypto.randomBytes(16);
+    const derived = crypto.scryptSync(String(password), salt, 64);
+    return `scrypt$${salt.toString('hex')}$${derived.toString('hex')}`;
 }
 
 function decryptPassword(encryptedPassword) {
-    return Buffer.from(encryptedPassword, 'base64').toString('utf-8');
+    try {
+        return Buffer.from(encryptedPassword, 'base64').toString('utf-8');
+    } catch (e) {
+        return null;
+    }
+}
+
+function verifyPassword(storedPassword, password) {
+    if (typeof storedPassword !== 'string' || typeof password !== 'string') return false;
+    if (storedPassword.startsWith('scrypt$')) {
+        const parts = storedPassword.split('$');
+        if (parts.length !== 3) return false;
+        try {
+            const salt = Buffer.from(parts[1], 'hex');
+            const expected = Buffer.from(parts[2], 'hex');
+            const actual = crypto.scryptSync(password, salt, expected.length);
+            return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+        } catch (e) {
+            return false;
+        }
+    }
+    if (storedPassword === password) return true;
+    const decoded = decryptPassword(storedPassword);
+    return decoded === password;
+}
+
+// Rate limiting for login attempts (per IP).
+const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 15;
+function isLoginRateLimited(ip) {
+    const now = Date.now();
+    const entry = loginAttempts.get(ip);
+    if (!entry || now - entry.startedAt > LOGIN_WINDOW_MS) {
+        loginAttempts.set(ip, { count: 0, startedAt: now });
+        return false;
+    }
+    return entry.count >= LOGIN_MAX_ATTEMPTS;
+}
+function recordLoginFailure(ip) {
+    const now = Date.now();
+    const entry = loginAttempts.get(ip);
+    if (!entry || now - entry.startedAt > LOGIN_WINDOW_MS) {
+        loginAttempts.set(ip, { count: 1, startedAt: now });
+    } else {
+        entry.count += 1;
+    }
 }
 
 // Helper internal untuk menulis kembali/menyimpan data users ke file JSON
 function saveUsers(usersData) {
     try {
-        fs.writeFileSync(USERS_FILE, JSON.stringify(usersData, null, 2));
+        const tmpFile = `${USERS_FILE}.${process.pid}.tmp`;
+        fs.writeFileSync(tmpFile, JSON.stringify(usersData, null, 2));
+        fs.renameSync(tmpFile, USERS_FILE);
     } catch (err) {
         console.error("Gagal menyimpan data pengguna ke file users.json:", err.message);
     }
@@ -134,27 +254,100 @@ const LOG_FILE = path.join(__dirname, 'login_logs.json');
 function writeLog(username, role, action) {
     let logs = [];
     if (fs.existsSync(LOG_FILE)) {
-        try { 
-            logs = JSON.parse(fs.readFileSync(LOG_FILE, 'utf8')); 
-        } catch (e) { 
-            logs = []; 
+        try {
+            logs = JSON.parse(fs.readFileSync(LOG_FILE, 'utf8'));
+            if (!Array.isArray(logs)) logs = [];
+        } catch (e) {
+            logs = [];
         }
     }
-    
+
     // Format Waktu Jakarta/WIB
     const timestamp = new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
-    
+
     // Memasukkan data baru ke baris paling atas (indeks 0)
     logs.unshift({ username, role, action, timestamp });
-    
+
     // Batasi maksimum hanya menyimpan 300 log terbaru
     if (logs.length > 300) {
         logs = logs.slice(0, 300);
     }
-    
-    fs.writeFileSync(LOG_FILE, JSON.stringify(logs, null, 2));
+
+    try {
+        fs.writeFileSync(LOG_FILE, JSON.stringify(logs, null, 2));
+    } catch (err) {
+        console.error('Gagal menulis login_logs.json:', err.message);
+    }
 }
 // --- COMPRESSION & SETUP STATIC FILES ---
+async function readLastLines(filePath, maxLines, maxBytes = 1024 * 1024) {
+    const handle = await fs.promises.open(filePath, 'r');
+    try {
+        const stat = await handle.stat();
+        if (stat.size === 0) return { lines: '', truncated: false };
+        const bytesToRead = Math.min(stat.size, maxBytes);
+        const start = stat.size - bytesToRead;
+        const buffer = Buffer.alloc(bytesToRead);
+        await handle.read(buffer, 0, bytesToRead, start);
+        let text = buffer.toString('utf8');
+        if (start > 0) {
+            const nl = text.indexOf('\n');
+            if (nl >= 0) text = text.slice(nl + 1);
+        }
+        const lines = text.split(/\r?\n/);
+        if (lines.length && lines[lines.length - 1] === '') lines.pop();
+        return { lines: lines.slice(-maxLines).join('\n'), truncated: start > 0 };
+    } finally {
+        await handle.close();
+    }
+}
+
+app.disable('x-powered-by');
+
+// Security headers for every response.
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+});
+
+// Only the browser bundle and live HLS segments are public. Everything else
+// (users.json, login_logs.json, .env, server.js, sessions/, logs) stays blocked.
+const PUBLIC_ROOT_FILES = new Set([
+    '/',
+    '/index.html',
+    '/style.css',
+    '/script.js',
+    '/hls.min.js',
+    '/Logo_Sispala.png',
+    '/Logo_UNS.png'
+]);
+app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    const p = req.path;
+    if (p.startsWith('/api/')) {
+        res.setHeader('Cache-Control', 'no-store');
+        return next();
+    }
+    if (PUBLIC_ROOT_FILES.has(p)) return next();
+    if (/^\/Streams\/cam[1-4]\/(index\.m3u8|seg\d+\.ts)$/.test(p)) {
+        if (!req.session || !req.session.user) return res.status(401).type('text/plain').send('Login required');
+        try {
+            const st = fs.statSync(path.join(__dirname, p));
+            const maxAgeMs = p.endsWith('.m3u8') ? 15000 : 5 * 60 * 1000;
+            if (Date.now() - st.mtimeMs > maxAgeMs) {
+                return res.status(404).type('text/plain').send('Stream offline');
+            }
+        } catch (e) {
+            return res.status(404).type('text/plain').send('Stream not available');
+        }
+        return next();
+    }
+    if (p.startsWith('/recordings/')) return next(); // handled only by the authenticated route below
+    if (p === '/favicon.ico') return res.status(204).end();
+    return res.status(404).type('text/plain').send('Not found');
+});
 try {
     const compression = require('compression');
     app.use(compression({
@@ -172,27 +365,42 @@ try {
     console.warn('[Server] Module compression not loaded, proceeding without gzip compression.');
 }
 
-app.use(express.static(__dirname, {
+const staticMiddleware = express.static(__dirname, {
+    index: 'index.html',
     maxAge: '1h',
     setHeaders: (res, filePath) => {
         // Live streams must not be cached; static JS, CSS, and logos can be cached safely
         if (filePath.endsWith('.m3u8') || filePath.endsWith('.ts') || filePath.includes('Streams')) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        } else if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
         } else if (filePath.endsWith('.js') || filePath.endsWith('.css') || filePath.endsWith('.png')) {
             res.setHeader('Cache-Control', 'public, max-age=3600');
         }
     }
-}));
+});
+app.use((req, res, next) => {
+    const p = req.path;
+    if (PUBLIC_ROOT_FILES.has(p) || /^\/Streams\/cam[1-4]\/(index\.m3u8|seg\d+\.ts)$/.test(p)) {
+        return staticMiddleware(req, res, next);
+    }
+    return next();
+});
 
 const recordingsDirName = 'Recordings';
 const recordingsRoot = path.join(__dirname, recordingsDirName);
 
 app.get('/recordings/:cam/:file', requireAdminOrSuperadmin, (req, res) => {
     const { cam, file } = req.params;
+    if (!/^cam[1-4]$/.test(cam) || !/^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}\.mp4$/.test(file)) {
+        return res.status(400).send('Parameter rekaman tidak valid.');
+    }
     const roots = getRecordingRoots();
     for (const root of roots) {
         if (root.isMounted) {
-            const filePath = path.join(root.basePath, cam, file);
+            const baseDir = path.resolve(root.basePath, cam);
+            const filePath = path.resolve(baseDir, file);
+            if (!filePath.startsWith(baseDir + path.sep)) continue;
             if (fs.existsSync(filePath)) {
                 try {
                     const stat = fs.statSync(filePath);
@@ -211,8 +419,8 @@ app.get('/recordings/:cam/:file', requireAdminOrSuperadmin, (req, res) => {
                     return res.download(filePath, file);
                 }
                 res.setHeader('Accept-Ranges', 'bytes');
-                res.setHeader('Cache-Control', 'public, max-age=86400');
-                return res.sendFile(filePath, { maxAge: '1d', acceptRanges: true }, (err) => {
+                res.setHeader('Cache-Control', 'private, max-age=3600');
+                return res.sendFile(filePath, { maxAge: '1h', acceptRanges: true }, (err) => {
                     if (err) {
                         if (err.code === 'ECONNRESET' || err.code === 'EPIPE' || (err.message && err.message.includes('aborted'))) {
                             // Client disconnected, standard browser behavior
@@ -233,17 +441,17 @@ app.get('/recordings/:cam/:file', requireAdminOrSuperadmin, (req, res) => {
 // DIUBAH: Login sekarang membaca data akun dari file JSON lokal
 // app.post('/api/login', (req, res) => {
 //     const { username, password } = req.body;
-    
+
 //     // Mengambil data user terbaru dari database file JSON
 //     const users = readUsers();
 //     const user = users.find(u => u.username === username && u.password === password);
-    
+
 //     if (user) {
 //         req.session.user = { username: user.username, role: user.role };
-        
+
 //         // CATAT LOG LOGIN
 //         writeLog(user.username, user.role, 'LOGIN');
-        
+
 //         res.json({ success: true, role: user.role });
 //     } else {
 //         res.status(401).json({ success: false, message: 'Username atau Password salah' });
@@ -251,54 +459,53 @@ app.get('/recordings/:cam/:file', requireAdminOrSuperadmin, (req, res) => {
 // });
 
 app.post('/api/login', (req, res) => {
-    const { username, password } = req.body;
-    
+    const { username, password } = req.body || {};
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+
+    if (typeof username !== 'string' || typeof password !== 'string' || !username.trim()) {
+        return res.status(400).json({ success: false, message: 'Username dan Password wajib diisi.' });
+    }
+    if (isLoginRateLimited(clientIp)) {
+        return res.status(429).json({ success: false, message: 'Terlalu banyak percobaan login. Coba lagi dalam beberapa menit.' });
+    }
+
     console.log(`[LOGIN TRY] Username: ${username}`);
 
     const users = readUsers();
-    
-    // 1. Cari user di database tanpa sensitif huruf besar/kecil
-    const user = users.find(u => u.username.toLowerCase() === username.toLowerCase());
-    
+    const user = users.find(u => u.username.toLowerCase() === username.trim().toLowerCase());
+
+    if (user && verifyPassword(user.password, password)) {
+        // Upgrade legacy plaintext/Base64 passwords to scrypt on successful login.
+        if (!user.password.startsWith('scrypt$')) {
+            user.password = hashPassword(password);
+            saveUsers(users);
+        }
+        req.session.user = { username: user.username, role: user.role };
+        writeLog(user.username, user.role, 'LOGIN');
+        console.log(`[LOGIN SUCCESS] ${user.username} berhasil masuk.`);
+        return res.json({ success: true, role: user.role });
+    }
+
+    recordLoginFailure(clientIp);
     if (user) {
-        let isValidPassword = false;
-
-        // 2. BYPASS UNTUK AKUN GUEST (warga) YANG SUDAH TERENKRIPSI DI USERS.JSON
-        if (user.username.toLowerCase() === 'warga') {
-            // Ubah input 'sehatselalu' menjadi Base64 untuk dicocokkan dengan DB
-            const encryptedInput = encryptPassword(password);
-            isValidPassword = (user.password === encryptedInput);
-        } else {
-            // 3. LOGIKA UNTUK ADMIN & SUPERADMIN (Bisa membaca Base64 atau Teks Asli)
-            const isBase64 = /^[a-zA-Z0-9+/]+={0,2}$/.test(user.password) && (user.password.length % 4 === 0);
-
-            if (isBase64) {
-                try {
-                    const decrypted = decryptPassword(user.password);
-                    isValidPassword = (decrypted === password);
-                } catch (e) {
-                    isValidPassword = (user.password === password);
-                }
-            } else {
-                // Jika password superadmin lama berupa teks asli
-                isValidPassword = (user.password === password);
-            }
-        }
-
-        // 4. JIKA PASSWORD VALID, BERIKAN AKSES LOGIN
-        if (isValidPassword) {
-            req.session.user = { username: user.username, role: user.role };
-            writeLog(user.username, user.role, 'LOGIN');
-            console.log(`[LOGIN SUCCESS] ${username} berhasil masuk.`);
-            return res.json({ success: true, role: user.role });
-        } else {
-            console.log(`[LOGIN FAILED] Password salah untuk user: ${username}`);
-        }
+        console.log(`[LOGIN FAILED] Password salah untuk user: ${username}`);
     } else {
         console.log(`[LOGIN FAILED] Username tidak ditemukan di database: ${username}`);
     }
-
     res.status(401).json({ success: false, message: 'Username atau Password salah' });
+});
+
+// Guest login avoids shipping hardcoded guest credentials in the browser bundle.
+app.post('/api/guest-login', (req, res) => {
+    const users = readUsers();
+    const guest = users.find(u => (u.username || '').toLowerCase() === 'warga' && u.role === 'guest')
+        || users.find(u => u.role === 'guest');
+    if (!guest) {
+        return res.status(404).json({ success: false, message: 'Akun guest belum tersedia.' });
+    }
+    req.session.user = { username: guest.username, role: 'guest' };
+    writeLog(guest.username, guest.role, 'LOGIN');
+    return res.json({ success: true, role: 'guest' });
 });
 
 app.get('/api/check-session', (req, res) => {
@@ -315,19 +522,16 @@ app.post('/api/logout', (req, res) => {
         // CATAT LOG LOGOUT
         writeLog(req.session.user.username, req.session.user.role, 'LOGOUT');
     }
-    req.session.destroy();
-    res.json({ success: true });
+    req.session.destroy(() => {
+        res.json({ success: true });
+    });
 });
 
 // BARU: API untuk Membuat Akun Baru (Hanya untuk Superadmin) -> Disimpan ke JSON
-app.post('/api/create-account', (req, res) => {
-    if (!req.session.user || req.session.user.role !== 'superadmin') {
-        return res.status(403).json({ success: false, message: 'Unauthorized: Hanya Superadmin yang dapat membuat akun.' });
-    }
+app.post('/api/create-account', requireSuperadmin, (req, res) => {
+    const { newUsername, newPassword, newRole } = req.body || {};
 
-    const { newUsername, newPassword, newRole } = req.body;
-
-    if (!newUsername || !newPassword || !newRole) {
+    if (typeof newUsername !== 'string' || typeof newPassword !== 'string' || !newUsername.trim() || !newPassword) {
         return res.json({ success: false, message: 'Data tidak lengkap.' });
     }
 
@@ -335,74 +539,49 @@ app.post('/api/create-account', (req, res) => {
         return res.json({ success: false, message: 'Role tidak valid! Harus admin atau guest.' });
     }
 
+    const username = newUsername.trim();
+    if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) {
+        return res.json({ success: false, message: 'Username harus 3-32 karakter (huruf, angka, titik, garis bawah, atau strip).' });
+    }
     const users = readUsers();
 
-    if (users.find(u => u.username.toLowerCase() === newUsername.toLowerCase())) {
+    if (users.find(u => u.username.toLowerCase() === username.toLowerCase())) {
         return res.json({ success: false, message: 'Username sudah terdaftar!' });
     }
 
-    const encryptedPassword = encryptPassword(newPassword);
-
-    // Dorong data yang sudah terenkripsi ke file database
-    users.push({ 
-        username: newUsername, 
-        password: encryptedPassword, // <-- Menggunakan password yang sudah di-encrypt (Base64)
-        role: newRole 
+    users.push({
+        username,
+        password: hashPassword(newPassword),
+        role: newRole
     });
-    
+
     saveUsers(users);
 
-    writeLog(req.session.user.username, req.session.user.role, `CREATE_ACCOUNT: ${newUsername} (${newRole})`);
+    writeLog(req.session.user.username, req.session.user.role, `CREATE_ACCOUNT: ${username} (${newRole})`);
 
-    res.json({ success: true, message: `Akun ${newUsername} dengan role [${newRole}] berhasil dibuat!` });
+    res.json({ success: true, message: `Akun ${username} dengan role [${newRole}] berhasil dibuat!` });
 });
 
-// BARU: API untuk Memodifikasi/Mengubah Password dan Role Akun yang Sudah Ada (Hanya untuk Superadmin) -> Diperbarui ke JSON
-// BARU: API untuk Mengambil Daftar Username saja untuk Fitur Suggest Dropdown (Hanya untuk Superadmin)
-
-app.get('/api/users-list', (req, res) => {
-    if (!req.session.user || req.session.user.role !== 'superadmin') {
-        return res.status(403).json({ success: false, message: 'Unauthorized' });
-    }
+// API: Mengambil Daftar Pengguna (Sesama Superadmin tidak saling melihat)
+// Password hashes are intentionally never returned to the browser.
+app.get('/api/users-list', requireSuperadmin, (req, res) => {
     try {
         const users = readUsers();
         const currentUsername = req.session.user.username;
-
-        // Filter dan Dekripsi password khusus untuk ditampilkan ke Superadmin di tabel
         const filteredUsers = users
-            .filter(u => u.username !== currentUsername) // Sesuai permintaan: sesama superadmin tidak saling lihat
-            .map(u => {
-                let plainPassword = u.password;
-                try {
-                    // Coba dekripsi password acak menjadi teks asli untuk ditampilkan di tabel
-                    plainPassword = decryptPassword(u.password);
-                } catch (e) {
-                    // Jika gagal/password bawaan lama belum terenkripsi, biarkan teks asli
-                    plainPassword = u.password;
-                }
-                
-                return {
-                    username: u.username,
-                    role: u.role,
-                    password: plainPassword // Teks asli yang dikirim ke tabel HTML Anda
-                };
-            });
-
+            .filter(u => u.role !== 'superadmin' || u.username === currentUsername)
+            .map(u => ({ username: u.username, role: u.role }));
         res.json({ success: true, users: filteredUsers });
     } catch (e) {
         res.status(500).json({ success: false, error: 'Gagal mengambil daftar pengguna' });
     }
 });
 
-app.post('/api/modify-account', (req, res) => {
-    // Validasi hak akses khusus superadmin
-    if (!req.session.user || req.session.user.role !== 'superadmin') {
-        return res.status(403).json({ success: false, message: 'Unauthorized: Akses ditolak!' });
-    }
+// BARU: API untuk Memodifikasi/Mengubah Password dan Role Akun yang Sudah Ada (Hanya untuk Superadmin) -> Diperbarui ke JSON
+app.post('/api/modify-account', requireSuperadmin, (req, res) => {
+    const { username, newPassword, newRole } = req.body || {};
 
-    const { username, newPassword, newRole } = req.body;
-
-    if (!username) {
+    if (typeof username !== 'string' || !username.trim()) {
         return res.json({ success: false, message: 'Target username harus diisi.' });
     }
 
@@ -410,7 +589,7 @@ app.post('/api/modify-account', (req, res) => {
     const users = readUsers();
 
     // Cari akun berdasarkan username target
-    const targetUser = users.find(u => u.username.toLowerCase() === username.toLowerCase());
+    const targetUser = users.find(u => u.username.toLowerCase() === username.trim().toLowerCase());
 
     if (!targetUser) {
         return res.json({ success: false, message: `Akun dengan username "${username}" tidak ditemukan.` });
@@ -418,14 +597,20 @@ app.post('/api/modify-account', (req, res) => {
 
     // Ambil password baru dari parameter newPassword atau password (mencegah mismatch parameter frontend)
     const passwordVal = newPassword || req.body.password;
-    if (passwordVal && passwordVal.trim() !== "") {
-        targetUser.password = encryptPassword(passwordVal);
+    if (passwordVal !== undefined && passwordVal !== null && String(passwordVal).trim() !== "") {
+        targetUser.password = hashPassword(String(passwordVal));
     }
 
     // Jika role baru dipilih/diisi, perbarui role akun target
-    if (newRole && newRole.trim() !== "") {
+    if (newRole !== undefined && newRole !== null && String(newRole).trim() !== "") {
         if (!['superadmin', 'admin', 'guest'].includes(newRole)) {
             return res.json({ success: false, message: 'Role tidak valid!' });
+        }
+        if (targetUser.role === 'superadmin' && newRole !== 'superadmin') {
+            const remainingSuperadmins = users.filter(u => u.role === 'superadmin' && u.username !== targetUser.username).length;
+            if (remainingSuperadmins === 0) {
+                return res.json({ success: false, message: 'Tidak dapat menurunkan superadmin terakhir.' });
+            }
         }
         targetUser.role = newRole;
     }
@@ -436,77 +621,46 @@ app.post('/api/modify-account', (req, res) => {
     writeLog(req.session.user.username, req.session.user.role, `MODIFY_ACCOUNT: ${username}`);
 
     res.json({
-        success: true, 
-        message: `Akun "${targetUser.username}" berhasil dimodifikasi secara permanen!` 
+        success: true,
+        message: `Akun "${targetUser.username}" berhasil dimodifikasi secara permanen!`
     });
 });
 
 // API BARU: Menghapus Akun Terdaftar (Hanya bisa diakses oleh Superadmin)
-app.post('/api/delete-account', (req, res) => {
-    if (!req.session.user || req.session.user.role !== 'superadmin') {
-        return res.status(403).json({ success: false, error: 'Unauthorized' });
-    }
-
-    const { username } = req.body;
-    if (!username) {
+app.post('/api/delete-account', requireSuperadmin, (req, res) => {
+    const { username } = req.body || {};
+    if (typeof username !== 'string' || !username.trim()) {
         return res.status(400).json({ success: false, error: 'Username tidak boleh kosong' });
     }
+    const targetName = username.trim();
 
     // Mencegah superadmin menghapus akun dirinya sendiri secara tidak sengaja
-    if (username === req.session.user.username) {
+    if (targetName.toLowerCase() === String(req.session.user.username).toLowerCase()) {
         return res.status(400).json({ success: false, error: 'Anda tidak dapat menghapus akun Anda sendiri yang sedang aktif!' });
     }
 
     try {
         let users = readUsers();
-        const userIndex = users.findIndex(u => u.username === username);
-
-        if (userIndex === -1) {
+        const targetUser = users.find(u => u.username.toLowerCase() === targetName.toLowerCase());
+        if (!targetUser) {
             return res.status(404).json({ success: false, error: 'Akun tidak ditemukan' });
         }
+        if (targetUser.role === 'superadmin' && users.filter(u => u.role === 'superadmin').length <= 1) {
+            return res.status(400).json({ success: false, error: 'Superadmin terakhir tidak dapat dihapus.' });
+        }
+        users = users.filter(u => u !== targetUser);
+        saveUsers(users);
 
-        // Hapus user dari array data
-        users.splice(userIndex, 1);
-        
-        // Simpan kembali ke file users.json
-        fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 4));
+        writeLog(req.session.user.username, req.session.user.role, `DELETE_ACCOUNT: ${targetUser.username}`);
 
-        writeLog(req.session.user.username, req.session.user.role, `DELETE_ACCOUNT: ${username}`);
-
-        res.json({ success: true, message: `Akun "${username}" berhasil dihapus.` });
+        res.json({ success: true, message: `Akun "${targetUser.username}" berhasil dihapus.` });
     } catch (e) {
         res.status(500).json({ success: false, error: 'Gagal memproses penghapusan akun di server' });
     }
 });
 
-// API: Mengambil Daftar Pengguna yang Sudah Difilter (Sesama Superadmin tidak saling melihat)
-app.get('/api/users-list', (req, res) => {
-    if (!req.session.user || req.session.user.role !== 'superadmin') {
-        return res.status(403).json({ success: false, message: 'Unauthorized' });
-    }
-    try {
-        const users = readUsers();
-        const currentUsername = req.session.user.username;
-
-        // FILTER: Tampilkan semua user, KECUALI akun superadmin lain
-        const filteredUsers = users.filter(u => {
-            if (u.role === 'superadmin' && u.username !== currentUsername) {
-                return false; // Jangan masukkan superadmin lain
-            }
-            return true;
-        });
-
-        res.json({ success: true, users: filteredUsers });
-    } catch (e) {
-        res.status(500).json({ success: false, error: 'Gagal mengambil daftar pengguna' });
-    }
-});
-
 // BARU: API untuk Mengambil Log Login/Logout (Hanya untuk Superadmin)
-app.get('/api/logs', (req, res) => {
-    if (!req.session.user || req.session.user.role !== 'superadmin') {
-        return res.status(403).json({ success: false, message: 'Unauthorized: Hanya Superadmin yang dapat mengakses log.' });
-    }
+app.get('/api/logs', requireSuperadmin, (req, res) => {
 
     let logs = [];
     if (fs.existsSync(LOG_FILE)) {
@@ -534,23 +688,23 @@ app.get('/api/logs', (req, res) => {
 function filterLinesByDate(lines, since, until) {
     const sinceDate = since ? new Date(since + 'T00:00:00') : null;
     const untilDate = until ? new Date(until + 'T23:59:59') : null;
-    
+
     if (!sinceDate && !untilDate) return lines;
-    
+
     let lastKeep = true;
     const filtered = [];
     const dateRegex = /(\d{4})-(\d{2})-(\d{2})/;
-    
+
     for (const line of lines) {
         const match = line.match(dateRegex);
         if (match) {
             const lineDateStr = `${match[1]}-${match[2]}-${match[3]}`;
             const lineDate = new Date(lineDateStr + 'T12:00:00'); // set ke siang hari untuk menghindari pergeseran zona waktu
-            
+
             let keep = true;
             if (sinceDate && lineDate < sinceDate) keep = false;
             if (untilDate && lineDate > untilDate) keep = false;
-            
+
             lastKeep = keep;
         }
         if (lastKeep) {
@@ -561,39 +715,35 @@ function filterLinesByDate(lines, since, until) {
 }
 
 // BARU: API untuk Mengambil Log System/Proses (Hanya untuk Superadmin)
-app.get('/api/system-logs', (req, res) => {
-    if (!req.session.user || req.session.user.role !== 'superadmin') {
-        return res.status(403).json({ success: false, message: 'Unauthorized: Hanya Superadmin yang dapat mengakses log sistem.' });
-    }
-
+app.get('/api/system-logs', requireSuperadmin, (req, res) => {
     const source = req.query.source || 'journalctl';
     const isDownload = req.query.download === 'true';
-    
+
     // Batasi baris log untuk mencegah load berlebih:
     // - UI dibatasi max 5.000 baris agar browser tidak lag/freeze saat merender
     // - Download dibatasi max 500.000 baris (default 100.000) agar log sejarah yang diunduh lengkap
     const UI_MAX_LIMIT = 5000;
     const DOWNLOAD_MAX_LIMIT = 500000;
-    const limit = isDownload 
-        ? Math.min(parseInt(req.query.limit) || 100000, DOWNLOAD_MAX_LIMIT)
-        : Math.min(parseInt(req.query.limit) || 500, UI_MAX_LIMIT);
-    
+    const requestedLimit = parseInt(req.query.limit, 10) || (isDownload ? 100000 : 500);
+    const limit = isDownload
+        ? Math.max(1, Math.min(requestedLimit, DOWNLOAD_MAX_LIMIT))
+        : Math.max(1, Math.min(requestedLimit, UI_MAX_LIMIT));
+
     const since = req.query.since;
     const until = req.query.until;
-    
+
     if (source === 'journalctl') {
-        const lineCount = limit;
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-        let cmd = 'journalctl -u sispala-stack.service';
+        const args = ['-u', 'sispala-stack.service'];
         if (since && dateRegex.test(since)) {
-            cmd += ` --since "${since}"`;
+            args.push('--since', since);
         }
         if (until && dateRegex.test(until)) {
-            cmd += ` --until "${until}"`;
+            args.push('--until', until);
         }
-        cmd += ` -n ${lineCount} --no-pager`;
+        args.push('-n', String(limit), '--no-pager');
 
-        exec(cmd, { maxBuffer: 1024 * 1024 * 100 }, (err, stdout, stderr) => {
+        execFile('journalctl', args, { maxBuffer: 1024 * 1024 * 100 }, (err, stdout, stderr) => {
             if (err) {
                 // Fallback jika journalctl gagal / tidak tersedia
                 try {
@@ -607,14 +757,14 @@ app.get('/api/system-logs', (req, res) => {
                             res.setHeader('Content-Type', 'text/plain');
                             return res.send(lastLines);
                         } else {
-                            return res.json({ 
-                                success: true, 
-                                logs: `[Fallback server.log karena journalctl gagal: ${err.message}]\n\n` + lastLines 
+                            return res.json({
+                                success: true,
+                                logs: `[Fallback server.log karena journalctl gagal: ${err.message}]\n\n` + lastLines
                             });
                         }
                     }
                 } catch (e) {}
-                return res.status(500).json({ success: false, error: err.message, stderr });
+                return res.status(500).json({ success: false, error: 'Gagal membaca log sistem.' });
             }
             if (isDownload) {
                 res.setHeader('Content-Disposition', 'attachment; filename=journalctl_sispala_stack.log');
@@ -650,57 +800,68 @@ app.get('/api/system-logs', (req, res) => {
             return res.json({ success: true, logs: `File log ${logFile} belum ada atau masih kosong.` });
         }
 
+        if (!isDownload) {
+            // Tail only the needed bytes instead of loading a 50 MB+ log on every UI poll.
+            readLastLines(logPath, limit, 4 * 1024 * 1024).then((tail) => {
+                let lines = tail.lines;
+                if (since || until) lines = filterLinesByDate(lines.split('\n'), since, until).join('\n');
+                res.json({ success: true, logs: lines });
+            }).catch((err) => {
+                res.status(500).json({ success: false, error: 'Gagal membaca file log.' });
+            });
+            return;
+        }
+
         fs.readFile(logPath, 'utf8', (err, data) => {
             if (err) {
-                return res.status(500).json({ success: false, error: err.message });
+                return res.status(500).json({ success: false, error: 'Gagal membaca file log.' });
             }
             let lines = data.split('\n');
-            
-            // Filter data log berdasarkan rentang tanggal
             lines = filterLinesByDate(lines, since, until);
-            
-            // Batasi baris log yang akan dikirim ke client
             const lastLines = lines.slice(-limit).join('\n');
-            
-            if (isDownload) {
-                res.setHeader('Content-Disposition', `attachment; filename=filtered_${logFile}`);
-                res.setHeader('Content-Type', 'text/plain');
-                res.send(lastLines);
-            } else {
-                res.json({ success: true, logs: lastLines });
-            }
+            res.setHeader('Content-Disposition', `attachment; filename=filtered_${logFile}`);
+            res.setHeader('Content-Type', 'text/plain');
+            res.send(lastLines);
         });
     }
 });
 
-// BARU: API untuk Mengambil Log Auto-Cleanup untuk Storage Panel (Terbuka untuk memantau kapasitas, restricted to superadmin)
+// BARU: API untuk Mengambil Log Auto-Cleanup untuk Storage Panel (khusus superadmin)
 app.get('/api/cleanup-log', requireSuperadmin, (req, res) => {
     const logPath = path.join(__dirname, 'cleanup.log');
     if (!fs.existsSync(logPath)) {
         return res.json({ success: true, logs: 'Belum ada aktivitas pembersihan otomatis.' });
     }
-    fs.readFile(logPath, 'utf8', (err, data) => {
-        if (err) {
-            return res.status(500).json({ success: false, error: err.message });
-        }
-        const lines = data.trim().split('\n');
-        const lastLines = lines.slice(-20).join('\n');
-        res.json({ success: true, logs: lastLines });
+    readLastLines(logPath, 20, 256 * 1024).then((tail) => {
+        res.json({ success: true, logs: tail.lines || 'Belum ada aktivitas pembersihan otomatis.' });
+    }).catch(() => {
+        res.status(500).json({ success: false, error: 'Gagal membaca cleanup log.' });
     });
 });
 
-// --- API: Ambil Daftar Rekaman ---
 // --- API: Ambil Daftar Rekaman dengan Server-side Date Filter & Batched Stats ---
+const recordingsCache = new Map();
+const RECORDINGS_CACHE_TTL_MS = 10000;
 app.get('/api/recordings/:cam', requireAdminOrSuperadmin, async (req, res) => {
     const cam = req.params.cam;
-    const targetDate = req.query.date; // Format YYYY-MM-DD (opsional)
+    if (!/^cam[1-4]$/.test(cam)) {
+        return res.status(400).json({ success: false, error: 'Kamera tidak valid.' });
+    }
+    const targetDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date : undefined; // Format YYYY-MM-DD (opsional)
+    const forceFresh = req.query.fresh === '1';
+    const cacheKey = `${cam}_${targetDate || 'all'}`;
+    const cached = recordingsCache.get(cacheKey);
+    if (!forceFresh && cached && Date.now() < cached.expiresAt) {
+        return res.json(cached.data);
+    }
     const roots = getRecordingRoots();
     const validFiles = new Set();
     const now = Date.now();
 
     for (const root of roots) {
         if (root.isMounted) {
-            const dir = path.join(root.basePath, cam);
+            const dir = path.resolve(root.basePath, cam);
             try {
                 const files = await fs.promises.readdir(dir);
                 // Filter tanggal sebelum melakukan disk stat
@@ -733,6 +894,8 @@ app.get('/api/recordings/:cam', requireAdminOrSuperadmin, async (req, res) => {
     }
 
     const sorted = Array.from(validFiles).sort().reverse();
+    if (recordingsCache.size >= 40) recordingsCache.delete(recordingsCache.keys().next().value);
+    recordingsCache.set(cacheKey, { expiresAt: Date.now() + RECORDINGS_CACHE_TTL_MS, data: sorted });
     res.json(sorted);
 });
 
@@ -743,13 +906,17 @@ const EVENTS_CACHE_TTL_MS = 60000;
 // --- API: Ambil Event Deteksi AI ---
 app.get('/api/events/:cam', requireAdminOrSuperadmin, async (req, res) => {
     const cam = req.params.cam;
-    const targetDate = req.query.date; // Format: YYYY-MM-DD
+    if (!/^cam[1-4]$/.test(cam)) {
+        return res.status(400).json({ success: false, error: 'Kamera tidak valid.' });
+    }
+    const rawDate = req.query.date;
+    const targetDate = typeof rawDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : undefined; // Format: YYYY-MM-DD
     const cacheKey = `${cam}_${targetDate || 'all'}`;
     const now = Date.now();
     const forceFresh = req.query.fresh === '1';
     const todayStr = new Date().toLocaleString("en-CA", { timeZone: "Asia/Jakarta" }).slice(0, 10);
     const isToday = !targetDate || targetDate === todayStr;
-    const ttl = isToday ? 5000 : EVENTS_CACHE_TTL_MS; // 5s untuk hari ini (aktif merekam & deteksi berjalan), 60s untuk arsip riwayat lampau
+    const ttl = isToday ? 10000 : EVENTS_CACHE_TTL_MS; // 10s untuk hari ini (aktif merekam & deteksi berjalan), 60s untuk arsip riwayat lampau
 
     if (!forceFresh && eventsCache.has(cacheKey)) {
         const cached = eventsCache.get(cacheKey);
@@ -775,7 +942,7 @@ app.get('/api/events/:cam', requireAdminOrSuperadmin, async (req, res) => {
                 try {
                     const files = await fs.promises.readdir(dir);
                     const jsonFiles = files.filter(f => f.endsWith('.json') && (!targetDate || f.startsWith(targetDate)));
-                    
+
                     // Read json files in batches of 25 to avoid saturating Node.js thread pool
                     const BATCH_SIZE = 25;
                     for (let i = 0; i < jsonFiles.length; i += BATCH_SIZE) {
@@ -893,7 +1060,8 @@ app.get('/api/events/:cam', requireAdminOrSuperadmin, async (req, res) => {
         };
 
         // Cache response with LRU limit of 50 entries
-        if (eventsCache.size > 50) {
+        if (eventsCache.has(cacheKey)) eventsCache.delete(cacheKey);
+        if (eventsCache.size >= 50) {
             const oldestKey = eventsCache.keys().next().value;
             eventsCache.delete(oldestKey);
         }
@@ -1072,7 +1240,7 @@ async function getDiskStatsForRoot(root) {
     // Determine if this mount point is a dedicated external storage drive (e.g. /mnt/*, /media/*)
     // vs a shared directory on the root OS partition (e.g. /home/sispala/archive or local)
     const isDedicated = Boolean(
-        root.mountPoint && 
+        root.mountPoint &&
         (root.mountPoint.startsWith('/mnt/') || root.mountPoint.startsWith('/media/') || root.mountPoint.startsWith('/run/media/'))
     );
 
@@ -1372,8 +1540,8 @@ const MPV_IPC_ARG = process.platform === 'win32' ? '--input-ipc-server=\\\\.\\pi
 function setMpvVolume(vol) {
     const client = net.createConnection(MPV_IPC_PATH);
     client.on('connect', () => {
-        // Set MPV player volume to 100% to prevent compounding attenuation
-        const cmd = JSON.stringify({ command: ['set_property', 'volume', 100] }) + '\n';
+        const volume = Math.max(0, Math.min(100, parseInt(vol, 10) || 0));
+        const cmd = JSON.stringify({ command: ['set_property', 'volume', volume] }) + '\n';
         client.write(cmd);
         client.end();
     });
@@ -1408,23 +1576,40 @@ const audioUpload = multer({
 });
 
 function requireSuperadmin(req, res, next) {
-    if (req.session.user && req.session.user.role === 'superadmin') {
+    if (!req.session || !req.session.user) {
+        return res.status(401).json({ success: false, error: 'Sesi berakhir. Silakan login kembali.' });
+    }
+    if (req.session.user.role === 'superadmin') {
         next();
     } else {
-        res.status(403).json({ error: 'Unauthorized: Akses dibatasi untuk Superadmin saja.' });
+        res.status(403).json({ success: false, error: 'Unauthorized: Akses dibatasi untuk Superadmin saja.' });
     }
 }
 
 function requireAdminOrSuperadmin(req, res, next) {
-    if (req.session.user && (req.session.user.role === 'admin' || req.session.user.role === 'superadmin')) {
+    if (!req.session || !req.session.user) {
+        return res.status(401).json({ success: false, error: 'Sesi berakhir. Silakan login kembali.' });
+    }
+    if (req.session.user.role === 'admin' || req.session.user.role === 'superadmin') {
         next();
     } else {
-        res.status(403).json({ error: 'Unauthorized: Akses dibatasi untuk Admin atau Superadmin saja.' });
+        res.status(403).json({ success: false, error: 'Unauthorized: Akses dibatasi untuk Admin atau Superadmin saja.' });
     }
+}
+
+// Helper to validate a plain audio filename (no path separators or traversal)
+function isSafeAudioFilename(filename) {
+    return typeof filename === 'string'
+        && filename.length > 0
+        && filename.length <= 180
+        && /^[\w.\- ]+$/.test(filename)
+        && !filename.includes('..')
+        && path.basename(filename) === filename;
 }
 
 // Helper to resolve the real path of a default file (checks project root, then audio library)
 function getDefaultFilePath(filename) {
+    if (!isSafeAudioFilename(filename)) return null;
     // 1) Project root
     const rootPath = path.join(__dirname, filename);
     if (fs.existsSync(rootPath)) return rootPath;
@@ -1447,16 +1632,17 @@ function isDefaultFile(filename) {
 
 // Helper to resolve the correct path for a configured audio file
 function getAudioFilePath(filename) {
-    if (!filename) return null;
+    if (!isSafeAudioFilename(filename)) return null;
     // Check if it's a default file
     if (isDefaultFile(filename)) {
         const resolved = getDefaultFilePath(filename);
         if (resolved) return resolved;
     }
     // Check in the audio library directory
-    const pathInLib = path.join(AUDIO_DIR_PATH, filename);
-    if (fs.existsSync(pathInLib)) return pathInLib;
-    
+    const pathInLib = path.resolve(AUDIO_DIR_PATH, filename);
+    const libRoot = path.resolve(AUDIO_DIR_PATH) + path.sep;
+    if (pathInLib.startsWith(libRoot) && fs.existsSync(pathInLib)) return pathInLib;
+
     // Fallback: try each default file in order from JSON library
     try {
         const lib = readAudioLibrary();
@@ -1478,10 +1664,20 @@ app.get('/api/audio/config', requireSuperadmin, (req, res) => {
 
 // 2. Update audio config
 app.post('/api/audio/config', requireSuperadmin, (req, res) => {
-    const { alarmFile, sirineFile, masterVolume } = req.body;
+    const { alarmFile, sirineFile, masterVolume } = req.body || {};
     const config = readAudioConfig();
-    if (alarmFile !== undefined) config.alarmFile = alarmFile;
-    if (sirineFile !== undefined) config.sirineFile = sirineFile;
+    if (alarmFile !== undefined) {
+        if (!isSafeAudioFilename(alarmFile) || !getAudioFilePath(alarmFile)) {
+            return res.status(400).json({ success: false, error: 'File alarm tidak valid atau tidak ditemukan.' });
+        }
+        config.alarmFile = alarmFile;
+    }
+    if (sirineFile !== undefined) {
+        if (!isSafeAudioFilename(sirineFile) || !getAudioFilePath(sirineFile)) {
+            return res.status(400).json({ success: false, error: 'File sirine tidak valid atau tidak ditemukan.' });
+        }
+        config.sirineFile = sirineFile;
+    }
     if (masterVolume !== undefined) {
         const vol = parseInt(masterVolume);
         if (!isNaN(vol) && vol >= 0 && vol <= 100) {
@@ -1537,10 +1733,17 @@ app.get('/api/audio/list', requireSuperadmin, (req, res) => {
 // 5. Delete an audio file
 app.delete('/api/audio/:filename', requireSuperadmin, (req, res) => {
     const filename = req.params.filename;
+    if (!isSafeAudioFilename(filename)) {
+        return res.status(400).json({ error: 'Nama file tidak valid.' });
+    }
     if (isDefaultFile(filename)) {
         return res.status(400).json({ error: `File default "${filename}" tidak dapat dihapus!` });
     }
-    const filePath = path.join(AUDIO_DIR_PATH, filename);
+    const filePath = path.resolve(AUDIO_DIR_PATH, filename);
+    const libRoot = path.resolve(AUDIO_DIR_PATH) + path.sep;
+    if (!filePath.startsWith(libRoot)) {
+        return res.status(400).json({ error: 'Nama file tidak valid.' });
+    }
     try {
         const lib = readAudioLibrary();
         const idx = lib.findIndex(item => item.filename === filename);
@@ -1554,15 +1757,14 @@ app.delete('/api/audio/:filename', requireSuperadmin, (req, res) => {
         writeLog(req.session.user.username, req.session.user.role, `AUDIO_DELETE: ${filename}`);
         res.json({ success: true, message: `File audio "${filename}" berhasil dihapus!` });
     } catch (e) {
-        res.status(500).json({ error: 'Gagal menghapus file: ' + e.message });
+        res.status(500).json({ error: 'Gagal menghapus file.' });
     }
 });
 
 // 5b. Download an audio file from the library
 app.get('/api/audio/download/:filename', requireSuperadmin, (req, res) => {
     const filename = req.params.filename;
-    // Prevent path traversal
-    if (!/^[\w.\- ]+$/.test(filename)) {
+    if (!isSafeAudioFilename(filename)) {
         return res.status(400).json({ error: 'Nama file tidak valid.' });
     }
     const filePath = getAudioFilePath(filename);
@@ -1574,9 +1776,12 @@ app.get('/api/audio/download/:filename', requireSuperadmin, (req, res) => {
 
 // 6. Update default channel configuration
 app.post('/api/audio/update-channel', requireSuperadmin, (req, res) => {
-    const { filename, defaultChannel } = req.body;
+    const { filename, defaultChannel } = req.body || {};
     if (!filename || !defaultChannel) {
         return res.status(400).json({ success: false, error: 'Filename dan defaultChannel harus diisi.' });
+    }
+    if (!isSafeAudioFilename(filename)) {
+        return res.status(400).json({ success: false, error: 'Nama file tidak valid.' });
     }
     if (!['stereo', 'left', 'right'].includes(defaultChannel)) {
         return res.status(400).json({ success: false, error: 'Channel tidak valid.' });
@@ -1596,206 +1801,213 @@ app.post('/api/audio/update-channel', requireSuperadmin, (req, res) => {
     }
 });
 
-// Global state to track active speaker broadcast
+// Global state to track active speaker broadcast (direct mpv child, no shell)
 let activeBroadcast = {
     proc: null,
     filename: null,
     isPaused: false
 };
 
-// Function to stop current broadcast and wait briefly to release audio resources
+function resetActiveBroadcast() {
+    activeBroadcast = { proc: null, filename: null, isPaused: false };
+}
+
+// Serialize start/stop transitions so concurrent requests cannot orphan an mpv process.
+let broadcastQueue = Promise.resolve();
+function enqueueBroadcast(task) {
+    const run = broadcastQueue.then(task, task);
+    broadcastQueue = run.catch(() => {});
+    return run;
+}
+
 function stopActiveBroadcast() {
     return new Promise((resolve) => {
-        if (activeBroadcast.proc) {
-            try {
-                activeBroadcast.proc.kill('SIGKILL');
-            } catch (e) {}
-            setTimeout(() => {
-                activeBroadcast.proc = null;
-                activeBroadcast.filename = null;
-                activeBroadcast.isPaused = false;
-                resolve();
-            }, 250); // 250ms delay for OS to clean up process and release ALSA device
-        } else {
-            resolve();
+        const proc = activeBroadcast.proc;
+        resetActiveBroadcast();
+        if (!proc || proc.exitCode !== null) {
+            return resolve();
         }
+        let finished = false;
+        const finish = () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            resolve();
+        };
+        try {
+            proc.kill('SIGTERM');
+        } catch (e) {
+            return finish();
+        }
+        const timer = setTimeout(() => {
+            try {
+                if (proc.exitCode === null) proc.kill('SIGKILL');
+            } catch (e) {}
+            finish();
+        }, 800);
+        proc.once('exit', finish);
+    });
+}
+
+function startMpvBroadcast(filePath, channel, filename) {
+    return new Promise((resolve, reject) => {
+        const args = ['--no-video', '--volume=100', MPV_IPC_ARG];
+        if (channel === 'left') {
+            args.push('--af=lavfi=[pan=stereo|c0=c0|c1=0*c0]');
+        } else if (channel === 'right') {
+            args.push('--af=lavfi=[pan=stereo|c0=0*c0|c1=c0]');
+        }
+        args.push(filePath);
+
+        let proc;
+        try {
+            proc = spawn('mpv', args, { stdio: 'ignore' });
+        } catch (err) {
+            return reject(err);
+        }
+        let settled = false;
+        proc.once('error', (err) => {
+            if (activeBroadcast.proc === proc) resetActiveBroadcast();
+            if (!settled) {
+                settled = true;
+                reject(err);
+            }
+        });
+        proc.once('spawn', () => {
+            if (settled) return;
+            settled = true;
+            activeBroadcast = { proc, filename, isPaused: false };
+            resolve(proc);
+        });
+        proc.once('exit', () => {
+            if (activeBroadcast.proc === proc) resetActiveBroadcast();
+        });
     });
 }
 
 // 6. Play broadcast on server speakers
-app.post('/api/audio/play', requireSuperadmin, (req, res) => {
-    const { filename, channel } = req.body;
-    if (!filename) {
-        return res.status(400).json({ error: 'Filename harus diisi.' });
+app.post('/api/audio/play', requireSuperadmin, async (req, res) => {
+    const { filename, channel } = req.body || {};
+    if (!isSafeAudioFilename(filename)) {
+        return res.status(400).json({ error: 'Filename tidak valid.' });
     }
-
+    const chosenChannel = channel === undefined ? 'stereo' : channel;
+    if (!['stereo', 'left', 'right'].includes(chosenChannel)) {
+        return res.status(400).json({ error: 'Channel tidak valid.' });
+    }
     const filePath = getAudioFilePath(filename);
     if (!filePath) {
         return res.status(404).json({ error: 'File audio tidak ditemukan di server.' });
     }
-
-    const config = readAudioConfig();
-    
-    // Choose channel filter: stereo, left, right
-    let mpvArgs = `--no-video --volume=100 ${MPV_IPC_ARG}`;
-    if (channel === 'left') {
-        mpvArgs += ` --af=lavfi="[pan=stereo|c0=c0|c1=0*c0]"`;
-    } else if (channel === 'right') {
-        mpvArgs += ` --af=lavfi="[pan=stereo|c0=0*c0|c1=c0]"`;
-    }
-
-    const command = `mpv ${mpvArgs} "${filePath}"`;
-    console.log(`Menjalankan broadcast: ${command}`);
-
-    writeLog(req.session.user.username, req.session.user.role, `AUDIO_PLAY: ${filename} (${channel || 'stereo'})`);
-
-    stopActiveBroadcast().then(() => {
-        const proc = exec(command, (error) => {
-            if (error && !proc.killed) {
-                console.error(`[MPV Broadcast Error]: ${error.message}`);
-            }
-            if (activeBroadcast.proc === proc) {
-                activeBroadcast.proc = null;
-                activeBroadcast.filename = null;
-                activeBroadcast.isPaused = false;
-            }
+    writeLog(req.session.user.username, req.session.user.role, `AUDIO_PLAY: ${filename} (${chosenChannel})`);
+    try {
+        await enqueueBroadcast(async () => {
+            await stopActiveBroadcast();
+            await startMpvBroadcast(filePath, chosenChannel, filename);
         });
-
-        activeBroadcast.proc = proc;
-        activeBroadcast.filename = filename;
-        activeBroadcast.isPaused = false;
-
         res.json({ success: true, message: `Memulai broadcast "${filename}"...`, filename });
-    });
+    } catch (err) {
+        console.error(`[MPV Broadcast Error]: ${err.message}`);
+        res.status(500).json({ error: 'Gagal memulai pemutar audio di server.' });
+    }
 });
 
 // 7. Pause broadcast (SIGSTOP)
 app.post('/api/audio/pause', requireSuperadmin, (req, res) => {
-    if (!activeBroadcast.proc) {
+    const proc = activeBroadcast.proc;
+    if (!proc || proc.exitCode !== null) {
         return res.status(400).json({ error: 'Tidak ada broadcast yang sedang berjalan.' });
     }
     if (activeBroadcast.isPaused) {
         return res.status(400).json({ error: 'Broadcast sudah di-pause.' });
     }
     try {
-        activeBroadcast.proc.kill('SIGSTOP');
+        proc.kill('SIGSTOP');
         activeBroadcast.isPaused = true;
         writeLog(req.session.user.username, req.session.user.role, 'AUDIO_PAUSE');
         res.json({ success: true, message: 'Broadcast di-pause.' });
     } catch (e) {
-        res.status(500).json({ error: 'Gagal mem-pause broadcast: ' + e.message });
+        res.status(500).json({ error: 'Gagal mem-pause broadcast.' });
     }
 });
 
 // 8. Resume broadcast (SIGCONT)
 app.post('/api/audio/resume', requireSuperadmin, (req, res) => {
-    if (!activeBroadcast.proc) {
+    const proc = activeBroadcast.proc;
+    if (!proc || proc.exitCode !== null) {
         return res.status(400).json({ error: 'Tidak ada broadcast yang sedang berjalan.' });
     }
     if (!activeBroadcast.isPaused) {
         return res.status(400).json({ error: 'Broadcast tidak sedang di-pause.' });
     }
     try {
-        activeBroadcast.proc.kill('SIGCONT');
+        proc.kill('SIGCONT');
         activeBroadcast.isPaused = false;
         writeLog(req.session.user.username, req.session.user.role, 'AUDIO_RESUME');
         res.json({ success: true, message: 'Broadcast dilanjutkan.' });
     } catch (e) {
-        res.status(500).json({ error: 'Gagal melanjutkan broadcast: ' + e.message });
+        res.status(500).json({ error: 'Gagal melanjutkan broadcast.' });
     }
 });
 
 // 9. Stop broadcast
-app.post('/api/audio/stop', requireSuperadmin, (req, res) => {
+app.post('/api/audio/stop', requireSuperadmin, async (req, res) => {
     if (!activeBroadcast.proc) {
         return res.json({ success: true, message: 'Tidak ada broadcast yang aktif.' });
     }
     try {
-        activeBroadcast.proc.kill('SIGKILL');
-        activeBroadcast.proc = null;
-        activeBroadcast.filename = null;
-        activeBroadcast.isPaused = false;
+        await enqueueBroadcast(() => stopActiveBroadcast());
         writeLog(req.session.user.username, req.session.user.role, 'AUDIO_STOP');
         res.json({ success: true, message: 'Broadcast dihentikan.' });
     } catch (e) {
-        res.status(500).json({ error: 'Gagal menghentikan broadcast: ' + e.message });
+        res.status(500).json({ error: 'Gagal menghentikan broadcast.' });
     }
 });
 
-// --- API: Trigger Alarm (Mock) ---
-app.get('/api/trigger-alarm', (req, res) => {
-    if (req.session.user && (req.session.user.role === 'admin' || req.session.user.role === 'superadmin')) {
-        console.log(`Alarm CH1 dipicu oleh: ${req.session.user.username}`);
-        writeLog(req.session.user.username, req.session.user.role, 'ALARM');
+// --- API: Trigger Alarm (Channel 1) ---
+app.post('/api/trigger-alarm', requireAdminOrSuperadmin, async (req, res) => {
+    console.log(`Alarm CH1 dipicu oleh: ${req.session.user.username}`);
+    const config = readAudioConfig();
+    const alarmFile = getAudioFilePath(config.alarmFile);
 
-        const config = readAudioConfig();
-        const alarmFile = getAudioFilePath(config.alarmFile);
+    if (!alarmFile) {
+        console.error("[MPV CH1 Error]: Audio file not found.");
+        return res.status(404).json({ error: "File audio alarm tidak ditemukan." });
+    }
 
-        if (!alarmFile) {
-            console.error("[MPV CH1 Error]: Audio file not found.");
-            return res.status(404).json({ error: "File audio alarm tidak ditemukan." });
-        }
-
-        const command = `mpv --no-video --volume=100 ${MPV_IPC_ARG} --af=lavfi="[pan=stereo|c0=c0|c1=0*c0]" "${alarmFile}"`;
-
-        stopActiveBroadcast().then(() => {
-            const proc = exec(command, (error) => {
-                if (error && !proc.killed) {
-                    console.error(`[MPV CH1 Error]: ${error.message}`);
-                }
-                if (activeBroadcast.proc === proc) {
-                    activeBroadcast.proc = null;
-                    activeBroadcast.filename = null;
-                    activeBroadcast.isPaused = false;
-                }
-            });
-
-            activeBroadcast.proc = proc;
-            activeBroadcast.filename = config.alarmFile;
-            activeBroadcast.isPaused = false;
+    writeLog(req.session.user.username, req.session.user.role, 'ALARM');
+    try {
+        await enqueueBroadcast(async () => {
+            await stopActiveBroadcast();
+            await startMpvBroadcast(alarmFile, 'left', config.alarmFile);
         });
-
         res.json({ success: true, message: "Alarm (Channel 1) berhasil dibunyikan!" });
-    } else {
-        res.status(403).json({ error: "Unauthorized: Akses ditolak." });
+    } catch (err) {
+        console.error(`[MPV CH1 Error]: ${err.message}`);
+        res.status(500).json({ error: "Gagal membunyikan alarm di server." });
     }
 });
 
-app.get('/api/trigger-sirine', (req, res) => {
-    if (req.session.user && (req.session.user.role === 'admin' || req.session.user.role === 'superadmin')) {
-        console.log(`Sirine CH2 dipicu oleh: ${req.session.user.username}`);
-        writeLog(req.session.user.username, req.session.user.role, 'SIRINE');
+app.post('/api/trigger-sirine', requireAdminOrSuperadmin, async (req, res) => {
+    console.log(`Sirine CH2 dipicu oleh: ${req.session.user.username}`);
+    const config = readAudioConfig();
+    const sirineFile = getAudioFilePath(config.sirineFile);
 
-        const config = readAudioConfig();
-        const sirineFile = getAudioFilePath(config.sirineFile);
+    if (!sirineFile) {
+        console.error("[MPV CH2 Error]: Audio file not found.");
+        return res.status(404).json({ error: "File audio sirine tidak ditemukan." });
+    }
 
-        if (!sirineFile) {
-            console.error("[MPV CH2 Error]: Audio file not found.");
-            return res.status(404).json({ error: "File audio sirine tidak ditemukan." });
-        }
-
-        const command = `mpv --no-video --volume=100 ${MPV_IPC_ARG} --af=lavfi="[pan=stereo|c0=0*c0|c1=c0]" "${sirineFile}"`;
-
-        stopActiveBroadcast().then(() => {
-            const proc = exec(command, (error) => {
-                if (error && !proc.killed) {
-                    console.error(`[MPV CH2 Error]: ${error.message}`);
-                }
-                if (activeBroadcast.proc === proc) {
-                    activeBroadcast.proc = null;
-                    activeBroadcast.filename = null;
-                    activeBroadcast.isPaused = false;
-                }
-            });
-
-            activeBroadcast.proc = proc;
-            activeBroadcast.filename = config.sirineFile;
-            activeBroadcast.isPaused = false;
+    writeLog(req.session.user.username, req.session.user.role, 'SIRINE');
+    try {
+        await enqueueBroadcast(async () => {
+            await stopActiveBroadcast();
+            await startMpvBroadcast(sirineFile, 'right', config.sirineFile);
         });
-
         res.json({ success: true, message: "Sirine (Channel 2) berhasil dibunyikan!" });
-    } else {
-        res.status(403).json({ error: "Unauthorized: Akses ditolak." });
+    } catch (err) {
+        console.error(`[MPV CH2 Error]: ${err.message}`);
+        res.status(500).json({ error: "Gagal membunyikan sirine di server." });
     }
 });
 
@@ -1809,9 +2021,46 @@ io.on('connection', (socket) => {
     });
 });
 
+// JSON error handler: return clean messages instead of stack traces.
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err && err.type === 'entity.parse.failed') {
+        return res.status(400).json({ success: false, message: 'Format JSON tidak valid.' });
+    }
+    console.error('[Server Error]', err && err.message);
+    res.status(500).json({ success: false, error: 'Terjadi kesalahan pada server.' });
+});
+
 // --- START SERVER ---
 const PORT = 8000;
 startStorageMonitor();
+
+// Remove stale HLS segments left behind by restarted/offline cameras.
+function cleanupOldStreamSegments() {
+    const streamsDir = path.join(__dirname, 'Streams');
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    fs.readdir(streamsDir, { withFileTypes: true }, (err, entries) => {
+        if (err) return;
+        for (const entry of entries) {
+            if (!entry.isDirectory() || !/^cam[1-4]$/.test(entry.name)) continue;
+            const camDir = path.join(streamsDir, entry.name);
+            fs.readdir(camDir, (readErr, files) => {
+                if (readErr) return;
+                for (const file of files) {
+                    if (!/^seg\d+\.ts$/.test(file) && file !== 'index.m3u8') continue;
+                    const filePath = path.join(camDir, file);
+                    fs.stat(filePath, (statErr, stat) => {
+                        if (statErr) return;
+                        if (stat.mtimeMs < cutoff) fs.unlink(filePath, () => {});
+                    });
+                }
+            });
+        }
+    });
+}
+cleanupOldStreamSegments();
+const streamCleanupTimer = setInterval(cleanupOldStreamSegments, 60 * 60 * 1000);
+if (streamCleanupTimer.unref) streamCleanupTimer.unref();
 
 // Initialize ALSA/PipeWire hardware volume from configuration on startup
 try {
