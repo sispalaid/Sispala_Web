@@ -11,6 +11,7 @@ set -a
 set +a
 
 MODEL_PATH="${CAM4_MODEL_PATH:-/home/sispala/yolo26n.engine}"
+INFERENCE_SIZE="${CAM4_INFERENCE_SIZE:-640x360}"
 DEVICE="${CAM4_DEVICE:-cuda:0}"
 BITRATE="${CAM4_BITRATE:-1.5M}"
 TIMEOUT="${CAM4_TIMEOUT:-15}"
@@ -57,7 +58,7 @@ while true; do
 		--device "$DEVICE" \
 		--thresh "0.5" \
 		--resolution "${OUT_RES:-source}" \
-		--inference-size "640x360" \
+		--inference-size "$INFERENCE_SIZE" \
 		--fps "source" \
 		--hls-time "2" \
 		--hls-list-size "4" \
