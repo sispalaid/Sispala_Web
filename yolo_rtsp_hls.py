@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import queue
 import re
 import threading
 import time
@@ -31,6 +32,24 @@ def stop_decode_proc(proc):
         try:
             proc.kill()
             proc.wait(timeout=1.0)
+        except Exception:
+            pass
+    stop_event = getattr(proc, '_inf_stop', None)
+    if stop_event:
+        stop_event.set()
+    thread = getattr(proc, '_inf_thread', None)
+    if thread and thread.is_alive():
+        thread.join(timeout=1.0)
+    stream = getattr(proc, '_inf_stream', None)
+    if stream:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    stdout = getattr(proc, 'stdout', None)
+    if stdout:
+        try:
+            stdout.close()
         except Exception:
             pass
 
@@ -162,6 +181,73 @@ def get_category_info(classname):
     if cn in CATEGORY_MAPPING:
         return CATEGORY_MAPPING[cn]
     return ('other', (129, 64, 255), '#ff4081')
+
+
+NV12_COLOR_CACHE = {}
+
+
+def bgr_to_nv12_yuv(bgr):
+    key = tuple(int(v) for v in bgr)
+    cached = NV12_COLOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    b, g, r = key
+    y = int(round(16.0 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0))
+    u = int(round(128.0 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255.0))
+    v = int(round(128.0 + (112.0 * r - 93.786 * g - 18.214 * b) / 255.0))
+    result = (max(0, min(255, y)), max(0, min(255, u)), max(0, min(255, v)))
+    NV12_COLOR_CACHE[key] = result
+    return result
+
+
+def fill_nv12_rect(y_plane, uv_plane, x1, y1, x2, y2, y_val, u_val, v_val):
+    height, width = y_plane.shape
+    x1 = max(0, min(width, int(x1)))
+    x2 = max(0, min(width, int(x2)))
+    y1 = max(0, min(height, int(y1)))
+    y2 = max(0, min(height, int(y2)))
+    if x2 <= x1 or y2 <= y1:
+        return
+    y_plane[y1:y2, x1:x2] = y_val
+    chroma_w = width // 2
+    chroma_h = height // 2
+    cx1 = max(0, min(chroma_w, x1 // 2))
+    cx2 = max(0, min(chroma_w, (x2 + 1) // 2))
+    cy1 = max(0, min(chroma_h, y1 // 2))
+    cy2 = max(0, min(chroma_h, (y2 + 1) // 2))
+    if cx2 <= cx1 or cy2 <= cy1:
+        return
+    row = np.empty((cx2 - cx1) * 2, dtype=np.uint8)
+    row[0::2] = u_val
+    row[1::2] = v_val
+    uv_plane[cy1:cy2, cx1 * 2:cx2 * 2] = row
+
+
+def draw_nv12_detection(y_plane, uv_plane, x1, y1, x2, y2, label, box_color):
+    height, width = y_plane.shape
+    x1 = max(0, min(width - 1, int(x1)))
+    y1 = max(0, min(height - 1, int(y1)))
+    x2 = max(x1, min(width - 1, int(x2)))
+    y2 = max(y1, min(height - 1, int(y2)))
+    y_val, u_val, v_val = bgr_to_nv12_yuv(box_color)
+    left = x1
+    top = y1
+    right = x2 + 1
+    bottom = y2 + 1
+    thickness = 2
+    fill_nv12_rect(y_plane, uv_plane, left, top, right, min(bottom, top + thickness), y_val, u_val, v_val)
+    fill_nv12_rect(y_plane, uv_plane, left, max(top, bottom - thickness), right, bottom, y_val, u_val, v_val)
+    fill_nv12_rect(y_plane, uv_plane, left, top, min(right, left + thickness), bottom, y_val, u_val, v_val)
+    fill_nv12_rect(y_plane, uv_plane, max(left, right - thickness), top, right, bottom, y_val, u_val, v_val)
+
+    (text_w, text_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+    y_label = max(y1, text_h + 10)
+    bg_x1 = x1
+    bg_y1 = y_label - text_h - 10
+    bg_x2 = x1 + text_w
+    bg_y2 = y_label + baseline - 10
+    fill_nv12_rect(y_plane, uv_plane, bg_x1, bg_y1, bg_x2 + 1, bg_y2 + 1, y_val, u_val, v_val)
+    cv2.putText(y_plane, label, (x1, y_label - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.5, 16, 1)
 
 
 class DetectionEventTracker:
@@ -541,7 +627,8 @@ def start_ffmpeg(
     bitrate,
     has_audio,
     source,
-    rtsp_transport
+    rtsp_transport,
+    input_pix_fmt='yuv420p'
 ):
     hls_path = os.path.join(streams_dir, 'index.m3u8')
     segment_pattern = os.path.join(streams_dir, 'seg%03d.ts')
@@ -562,7 +649,7 @@ def start_ffmpeg(
     # Input 0: Raw video frame input from stdin
     cmd += [
         '-f', 'rawvideo',
-        '-pix_fmt', 'yuv420p',
+        '-pix_fmt', input_pix_fmt,
         '-s', f'{width}x{height}',
         '-r', str(fps),
         '-i', '-',
@@ -681,31 +768,94 @@ def stop_ffmpeg_gracefully(proc, timeout=2.0):
             pass
 
 
-def start_ffmpeg_decode(source, width, height, fps, decode_device, rtsp_transport, timeout_seconds):
+def decode_inference_reader(stream, frame_bytes, out_queue, stop_event):
+    try:
+        while not stop_event.is_set():
+            data = stream.read(frame_bytes)
+            if len(data) != frame_bytes:
+                break
+            while not stop_event.is_set():
+                try:
+                    out_queue.put(data, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+    except Exception:
+        pass
+
+
+def start_ffmpeg_decode(source, width, height, fps, decode_device, rtsp_transport, timeout_seconds,
+                        out_width, out_height, inf_width, inf_height):
+    read_fd, write_fd = os.pipe()
+
+    if out_width == width and out_height == height:
+        full_chain = f'[full]hwdownload,format=nv12,fps={fps}[fullout]'
+    else:
+        full_chain = f'[full]scale_vaapi=w={out_width}:h={out_height},hwdownload,format=nv12,fps={fps}[fullout]'
+    if inf_width == width and inf_height == height:
+        small_chain = f'[small]hwdownload,format=nv12,fps={fps}[smallout]'
+    else:
+        small_chain = f'[small]scale_vaapi=w={inf_width}:h={inf_height},hwdownload,format=nv12,fps={fps}[smallout]'
+    filter_complex = f'[0:v]split=2[full][small];{full_chain};{small_chain}'
+
     cmd = [
         'ffmpeg',
         '-nostdin',
         '-hide_banner',
         '-loglevel', 'error',
         '-rtsp_transport', rtsp_transport,
-        '-timeout', str(timeout_seconds * 1000000),  # timeout in microseconds
+        '-timeout', str(timeout_seconds * 1000000),
         '-hwaccel', 'vaapi',
         '-hwaccel_device', decode_device,
         '-hwaccel_output_format', 'vaapi',
         '-i', source,
-        '-vf', 'hwdownload,format=nv12',
+        '-filter_complex', filter_complex,
+        '-map', '[fullout]',
         '-f', 'rawvideo',
         '-pix_fmt', 'nv12',
-        '-s', f'{width}x{height}',
+        '-s', f'{out_width}x{out_height}',
         '-r', str(fps),
-        '-'
+        'pipe:1',
+        '-map', '[smallout]',
+        '-f', 'rawvideo',
+        '-pix_fmt', 'nv12',
+        '-s', f'{inf_width}x{inf_height}',
+        '-r', str(fps),
+        f'pipe:{write_fd}'
     ]
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            pass_fds=(write_fd,)
+        )
+    except Exception:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
+    os.close(write_fd)
+
+    inf_frame_bytes = int(inf_width * inf_height * 1.5)
+    inf_stream = os.fdopen(read_fd, 'rb')
+    inf_queue = queue.Queue(maxsize=4)
+    inf_stop = threading.Event()
+    inf_thread = threading.Thread(
+        target=decode_inference_reader,
+        args=(inf_stream, inf_frame_bytes, inf_queue, inf_stop),
+        daemon=True,
+        name='decode-inference-reader'
+    )
+    inf_thread.start()
+    proc._inf_stream = inf_stream
+    proc._inf_queue = inf_queue
+    proc._inf_stop = inf_stop
+    proc._inf_thread = inf_thread
+
     global _active_decode_proc
     _active_decode_proc = proc
     return proc
-
 
 def main():
     args = parse_args()
@@ -781,6 +931,9 @@ def main():
     labels = model.names
 
 
+    inf_w, inf_h = inf_size if inf_size else (width, height)
+    out_w, out_h = out_size if out_size else (width, height)
+
     decode_proc = None
     if args.hw_decode == 'on':
         cap.release()
@@ -791,7 +944,11 @@ def main():
             fps,
             args.decode_device,
             args.rtsp_transport,
-            args.timeout
+            args.timeout,
+            out_w,
+            out_h,
+            inf_w,
+            inf_h
         )
 
     ffmpeg = None
@@ -812,12 +969,21 @@ def main():
         if now_time - last_cleanup_time > cleanup_interval:
             last_cleanup_time = now_time
             check_and_rotate_storage(args.record_dir, min_free_bytes, target_free_bytes)
+        nv12_buffer = None
+        nv12_frame = None
         if decode_proc:
-            frame_bytes = int(width * height * 1.5)
+            frame_bytes = int(out_w * out_h * 1.5)
             data = decode_proc.stdout.read(frame_bytes)
-            if len(data) != frame_bytes:
+            inf_data = None
+            if len(data) == frame_bytes:
+                inf_queue = getattr(decode_proc, '_inf_queue', None)
+                if inf_queue is not None:
+                    try:
+                        inf_data = inf_queue.get(timeout=5.0)
+                    except queue.Empty:
+                        inf_data = None
+            if len(data) != frame_bytes or inf_data is None:
                 stop_decode_proc(decode_proc)
-                # Gracefully close the encode FFmpeg so it writes the MP4 moov atom before exiting
                 if ffmpeg:
                     stop_ffmpeg_gracefully(ffmpeg, timeout=2.0)
                     ffmpeg = None
@@ -831,19 +997,24 @@ def main():
                     fps,
                     args.decode_device,
                     args.rtsp_transport,
-                    args.timeout
+                    args.timeout,
+                    out_w,
+                    out_h,
+                    inf_w,
+                    inf_h
                 )
                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [RECONNECT] cam={args.cam} reason=decoder_EOF action=decode_ffmpeg_restarted", flush=True)
-                # ffmpeg will be recreated when the first successful frame reaches the encode section
                 continue
-            # Decode NV12 from raw bytes to BGR frame in Python using OpenCV's fast color conversion
-            nv12_frame = np.frombuffer(data, dtype=np.uint8).reshape((height * 3 // 2, width))
-            frame = cv2.cvtColor(nv12_frame, cv2.COLOR_YUV2BGR_NV12)
+            nv12_buffer = bytearray(data)
+            nv12_frame = np.frombuffer(nv12_buffer, dtype=np.uint8).reshape((out_h * 3 // 2, out_w))
+            inf_nv12 = np.frombuffer(inf_data, dtype=np.uint8).reshape((inf_h * 3 // 2, inf_w))
+            inference_frame = cv2.cvtColor(inf_nv12, cv2.COLOR_YUV2BGR_NV12)
+            scale_x = out_w / inf_w
+            scale_y = out_h / inf_h
         else:
             ret, frame = cap.read()
             if not ret or frame is None:
                 cap.release()
-                # Gracefully close the encode FFmpeg so it writes the MP4 moov atom before exiting
                 if ffmpeg:
                     stop_ffmpeg_gracefully(ffmpeg, timeout=2.0)
                     ffmpeg = None
@@ -852,24 +1023,23 @@ def main():
                 time.sleep(5.0)
                 cap = cv2.VideoCapture(args.source)
                 if hasattr(cv2, 'CAP_PROP_TIMEOUT_MS'):
-                    cap.set(cv2.CAP_PROP_TIMEOUT_MS, 5000)  # 5 seconds timeout in milliseconds
+                    cap.set(cv2.CAP_PROP_TIMEOUT_MS, 5000)
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [RECONNECT] cam={args.cam} reason=capture_failed action=cv2_capture_reopened", flush=True)
-                # ffmpeg will be recreated when the first successful frame reaches the encode section
                 continue
-
-        if inf_size:
-            inf_w, inf_h = inf_size
-            inference_frame = cv2.resize(frame, (inf_w, inf_h))
-            scale_x = frame.shape[1] / inf_w
-            scale_y = frame.shape[0] / inf_h
-        else:
-            inference_frame = frame
-            scale_x = scale_y = 1.0
+            if inf_size:
+                inference_frame = cv2.resize(frame, (inf_w, inf_h))
+                scale_x = frame.shape[1] / inf_w
+                scale_y = frame.shape[0] / inf_h
+            else:
+                inference_frame = frame
+                scale_x = scale_y = 1.0
 
         results = model.predict(inference_frame, verbose=False, device=args.device)
         detections = results[0].boxes
 
+        y_plane = nv12_frame[:out_h] if nv12_frame is not None else None
+        uv_plane = nv12_frame[out_h:out_h + out_h // 2] if nv12_frame is not None else None
         frame_detected_items = []
         for i in range(len(detections)):
             xyxy = detections[i].xyxy.cpu().numpy().squeeze().astype(int)
@@ -892,44 +1062,69 @@ def main():
             cat_name, box_color, _ = get_category_info(classname)
             frame_detected_items.append((classname, conf))
 
-            cv2.rectangle(frame, (xmin, ymin), (xmax, ymax), box_color, 2)
-            (text_w, text_h), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-            y_label = max(ymin, text_h + 10)
-            cv2.rectangle(
-                frame,
-                (xmin, y_label - text_h - 10),
-                (xmin + text_w, y_label + base - 10),
-                box_color,
-                cv2.FILLED
-            )
-            cv2.putText(frame, label, (xmin, y_label - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+            if nv12_frame is not None:
+                draw_nv12_detection(y_plane, uv_plane, xmin, ymin, xmax, ymax, label, box_color)
+            else:
+                cv2.rectangle(frame, (xmin, ymin), (xmax, ymax), box_color, 2)
+                (text_w, text_h), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                y_label = max(ymin, text_h + 10)
+                cv2.rectangle(
+                    frame,
+                    (xmin, y_label - text_h - 10),
+                    (xmin + text_w, y_label + base - 10),
+                    box_color,
+                    cv2.FILLED
+                )
+                cv2.putText(frame, label, (xmin, y_label - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
 
         if frame_detected_items:
             tracker.add_detection(time.time(), frame_detected_items)
 
-        if out_size:
-            out_w, out_h = out_size
-            frame = cv2.resize(frame, (out_w, out_h))
+        if nv12_frame is not None:
+            if output_size is None:
+                output_size = (out_w, out_h)
+                ffmpeg = start_ffmpeg(
+                    output_size[0],
+                    output_size[1],
+                    fps,
+                    encode_fps,
+                    streams_dir,
+                    record_dir,
+                    args.hls_time,
+                    args.hls_list_size,
+                    args.segment_time,
+                    args.encoder,
+                    args.hw_device,
+                    target_bitrate,
+                    args.audio,
+                    args.source,
+                    args.rtsp_transport,
+                    input_pix_fmt='nv12'
+                )
+        else:
+            if out_size:
+                frame = cv2.resize(frame, (out_w, out_h))
 
-        if output_size is None:
-            output_size = (frame.shape[1], frame.shape[0])
-            ffmpeg = start_ffmpeg(
-                output_size[0],
-                output_size[1],
-                fps,
-                encode_fps,
-                streams_dir,
-                record_dir,
-                args.hls_time,
-                args.hls_list_size,
-                args.segment_time,
-                args.encoder,
-                args.hw_device,
-                target_bitrate,
-                args.audio,
-                args.source,
-                args.rtsp_transport
-            )
+            if output_size is None:
+                output_size = (frame.shape[1], frame.shape[0])
+                ffmpeg = start_ffmpeg(
+                    output_size[0],
+                    output_size[1],
+                    fps,
+                    encode_fps,
+                    streams_dir,
+                    record_dir,
+                    args.hls_time,
+                    args.hls_list_size,
+                    args.segment_time,
+                    args.encoder,
+                    args.hw_device,
+                    target_bitrate,
+                    args.audio,
+                    args.source,
+                    args.rtsp_transport,
+                    input_pix_fmt='yuv420p'
+                )
 
         try:
             if ffmpeg is None:
@@ -949,13 +1144,18 @@ def main():
                     target_bitrate,
                     args.audio,
                     args.source,
-                    args.rtsp_transport
+                    args.rtsp_transport,
+                    input_pix_fmt='nv12' if nv12_frame is not None else 'yuv420p'
                 )
                 consecutive_ffmpeg_crashes = 0
                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [RECONNECT] cam={args.cam} reason=decode_side_recovery action=encode_ffmpeg_lazily_restarted", flush=True)
-            # Convert BGR to YUV420p (I420) to optimize piping bandwidth and bypass FFmpeg CPU-heavy color math
-            yuv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
-            ffmpeg.stdin.write(yuv_frame.tobytes())
+            if nv12_frame is not None:
+                # Frames remain in NV12 end-to-end; the encoder uploads them directly to VAAPI.
+                ffmpeg.stdin.write(nv12_buffer)
+            else:
+                # Convert BGR to YUV420p (I420) only on the software-decode fallback path.
+                yuv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
+                ffmpeg.stdin.write(yuv_frame.tobytes())
             consecutive_ffmpeg_crashes = 0
         except (BrokenPipeError, AttributeError, OSError):
             consecutive_ffmpeg_crashes += 1
@@ -984,7 +1184,8 @@ def main():
                 target_bitrate,
                 args.audio,
                 args.source,
-                args.rtsp_transport
+                args.rtsp_transport,
+                input_pix_fmt='nv12' if nv12_frame is not None else 'yuv420p'
             )
             print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [RECONNECT] cam={args.cam} reason=encode_pipe_broken action=encode_ffmpeg_restarted", flush=True)
 
